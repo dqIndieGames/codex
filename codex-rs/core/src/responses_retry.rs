@@ -135,6 +135,9 @@ pub(crate) async fn handle_response_stream_error(
         ResponsesStreamRequest::RemoteCompactionV2 => RetryOperation::RemoteCompactionV2,
     };
     let mut runtime = sess.services.model_client.provider_runtime_receiver();
+    if is_terminal_sampling_outcome(&err) {
+        return Err(err);
+    }
     if matches!(err.details(), CodexErrorDetails::Stream(message)
         if message == crate::client::PROVIDER_RUNTIME_REFRESHED) {
         client_session.reset_retry_websocket_connection();

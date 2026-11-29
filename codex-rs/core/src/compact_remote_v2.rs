@@ -334,7 +334,7 @@ async fn run_remote_compaction_request_v2(
                             &turn_state, auth_owner.clone(), /*event_sender*/ None,
                             prompt, &settings.model_info, &step_context.session_telemetry,
                             SamplingOptions {
-                                reasoning_effort: effort,
+                                reasoning_effort: effort.clone(),
                                 reasoning_summary: settings.reasoning_summary,
                                 service_tier: settings.service_tier.clone(),
                             },
@@ -347,37 +347,43 @@ async fn run_remote_compaction_request_v2(
                             sess, turn_context, stream, CompactionRequestKind::Background(&cancellation),
                         ).await
                     } => result,
-            };
-            let error = match result { Ok(output) => return Ok(output), Err(error) => error };
-            let retry_at = error.retry_after().map(|advice| advice.deadline())
-                .unwrap_or_else(|| tokio::time::Instant::now() + crate::util::fixed_retry_delay());
-            if retry_state.retries >= max_retries || matches!(error.details(),
-                CodexErrorDetails::Interrupted | CodexErrorDetails::TurnAborted
-                | CodexErrorDetails::SessionBudgetExceeded | CodexErrorDetails::ContextWindowExceeded) {
-                return Err(error);
-            }
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted),
-                _ = runtime.changed() => return Err(CodexErr::TurnAborted),
-                record = retry_state.prepare_compaction_retry(max_retries, &error, sess, turn_context) => {
-                    if let Some(record) = record {
-crate::image_ladder_v2::apply_record(&mut Arc::make_mut(prompt).input, &record)?;
-                    }
-                },
-            }
-            retry_state.retries = retry_state.retries.saturating_add(1);
-            if retry_state.retries % 3 == 0 {
-                http_executor.recover_background_route(&mut turn_state).await?;
-            }
-            sess.notify_stream_error(turn_context,
-                format!("Reconnecting... {} (auto retry)", retry_state.retries), error).await;
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted),
-                _ = runtime.changed() => return Err(CodexErr::TurnAborted),
-                _ = tokio::time::sleep_until(retry_at) => {},
-            }
+                };
+                let error = match result {
+                    Ok(output) => return Ok(output),
+                    Err(error) => error,
+                };
+                let retry_at = error.retry_after().map(|advice| advice.deadline())
+                    .unwrap_or_else(|| tokio::time::Instant::now() + crate::util::fixed_retry_delay());
+                if retry_state.retries >= max_retries
+                    || crate::responses_retry::is_terminal_sampling_outcome(&error)
+                    || matches!(error.details(),
+                        CodexErrorDetails::Interrupted | CodexErrorDetails::TurnAborted
+                            | CodexErrorDetails::ContextWindowExceeded)
+                {
+                    return Err(error);
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted),
+                    _ = runtime.changed() => return Err(CodexErr::TurnAborted),
+                    record = retry_state.prepare_compaction_retry(max_retries, &error, sess, turn_context) => {
+                        if let Some(record) = record {
+                            crate::image_ladder_v2::apply_record(&mut Arc::make_mut(prompt).input, &record)?;
+                        }
+                    },
+                }
+                retry_state.retries = retry_state.retries.saturating_add(1);
+                if retry_state.retries % 3 == 0 {
+                    http_executor.recover_background_route(&mut turn_state).await?;
+                }
+                sess.notify_stream_error(turn_context,
+                    format!("Reconnecting... {} (auto retry)", retry_state.retries), error).await;
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted),
+                    _ = runtime.changed() => return Err(CodexErr::TurnAborted),
+                    _ = tokio::time::sleep_until(retry_at) => {},
+                }
             }
         }
         CompactionRequestTransport::Foreground(client_session) => client_session,
@@ -452,7 +458,7 @@ crate::image_ladder_v2::apply_record(&mut Arc::make_mut(prompt).input, &record)?
                 if let Some(record) = retry_state.prepare_compaction_retry(
                     max_retries, &err, sess, turn_context,
                 ).await {
-crate::image_ladder_v2::apply_record(&mut Arc::make_mut(prompt).input, &record)?;
+                    crate::image_ladder_v2::apply_record(&mut Arc::make_mut(prompt).input, &record)?;
                 }
                 handle_response_stream_error(
                     &mut retry_state,

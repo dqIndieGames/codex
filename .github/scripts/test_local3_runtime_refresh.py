@@ -72,7 +72,6 @@ model = "gpt-5.5"
 model_provider = "fixture"
 approval_policy = "never"
 sandbox_mode = "danger-full-access"
-force_service_tier_priority = false
 service_tier = {json.dumps(tier)}
 compact_prompt = "COMPACT_FIXTURE"
 model_auto_compact_token_limit = 200000
@@ -131,11 +130,11 @@ def exercise_refresh(binary, root, ws):
             return {k.lower(): v for k, v in entry['headers'].items()}.get('authorization')
         assert auth(first) == 'Bearer fixture-old'
         assert auth(second) == 'Bearer fixture-new'
-        assert second['payload']['service_tier'] == 'flex', 'same active turn uses refreshed tier'
+        assert second['payload'].get('service_tier') == first['payload'].get('service_tier'), 'provider refresh preserves the active turn service-tier choice (checklist 4.4)'
         assert all(r['transport'] == ('ws' if ws else 'http') for r in fixture.requests)
         assert all('-local3' not in r['user_agent'] for r in fixture.requests)
         return {'passed': True, 'case': 'refresh-ws' if ws else 'refresh-http',
-                'seconds': round(elapsed, 3), 'same_url_token_and_active_tier': True}
+                'seconds': round(elapsed, 3), 'same_url_token_refreshed_and_tier_preserved': True}
     finally:
         fixture.release.set()
         if rpc:
