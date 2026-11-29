@@ -1,13 +1,13 @@
+mod bundled_host;
+mod disabled;
 mod grpc_session;
-mod remote_session;
+mod tool_catalog;
 
+pub use bundled_host::BUNDLED_HOST_ARG;
+pub use bundled_host::default_host_program;
+pub use bundled_host::is_bundled_host;
+pub use bundled_host::register_bundled_host;
 pub use codex_code_mode_protocol::*;
+pub use disabled::DisabledCodeModeSessionProvider;
 pub use grpc_session::GrpcCodeModeSessionProvider;
-pub use remote_session::BUNDLED_HOST_ARG;
 pub use grpc_session::GrpcSessionOpenError;
-pub use remote_session::DisabledCodeModeSessionProvider;
-pub use remote_session::ProcessOwnedCodeModeSession;
-pub use remote_session::ProcessOwnedCodeModeSessionProvider;
-pub use remote_session::default_host_program;
-pub use remote_session::is_bundled_host;
-pub use remote_session::register_bundled_host;

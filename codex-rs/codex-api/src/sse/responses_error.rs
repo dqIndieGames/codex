@@ -5,7 +5,6 @@ use crate::error::ApiError;
 use crate::error::parse_terminal_provider_error;
 use crate::responses_headers::json_headers_to_http_headers;
 use codex_http_client::RetryAfter;
-use codex_protocol::protocol::MisalignmentErrorDetails;
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -21,6 +20,16 @@ struct Error {
     resets_at: Option<i64>,
     #[serde(default)]
     misalignment: Option<Value>,
+}
+
+pub(super) fn parse_error_event(
+    error: Option<&Value>,
+    headers: Option<&Value>,
+) -> Option<ApiError> {
+    Some(parse_failed_response_cause(
+        Some(serde_json::json!({"error": error})),
+        headers.cloned(),
+    ))
 }
 
 pub(crate) fn parse_failed_response(response: Option<Value>, headers: Option<Value>) -> ApiError {
@@ -57,45 +66,6 @@ pub(crate) fn parse_failed_response_cause(response: Option<Value>, headers: Opti
         Some(code @ ("request_too_large" | "request_body_too_large" | "payload_too_large" | "image_too_large"
             | "image_dimensions_exceeded" | "image_resolution_exceeded" | "image_pixel_limit_exceeded")) => ApiError::InvalidRequest {
             message: format!("{code}: {}", error.message.unwrap_or_default()),
-        },
-        Some("context_length_exceeded") => ApiError::ContextWindowExceeded,
-        Some(
-            "insufficient_quota"
-            | "credit_balance_exhausted"
-            | "organization_spend_limit_exceeded"
-            | "project_spend_limit_exceeded",
-        ) => ApiError::QuotaExceeded,
-        Some("usage_not_included") => ApiError::UsageNotIncluded,
-        Some("cyber_policy") => ApiError::CyberPolicy {
-            message: cyber_policy_message(error.message),
-        },
-        Some("bio_policy") => {
-            let message = error
-                .message
-                .filter(|message| !message.trim().is_empty())
-                .unwrap_or_else(|| {
-                    "This content was flagged for possible biological risk.".to_string()
-                });
-            ApiError::BioPolicy { message }
-        }
-        Some("misalignment_policy_violation") => {
-            let message = error
-                .message
-                .filter(|message| !message.trim().is_empty())
-                .unwrap_or_else(|| {
-                    "This request was blocked due to a misalignment policy violation.".to_string()
-                });
-            ApiError::MisalignmentPolicyViolation {
-                message,
-                misalignment: error.misalignment.and_then(|details| {
-                    serde_json::from_value::<MisalignmentErrorDetails>(details).ok()
-                }),
-            }
-        }
-        Some("invalid_prompt") => ApiError::InvalidPrompt {
-            message: error
-                .message
-                .unwrap_or_else(|| "Invalid request.".to_string()),
         },
         Some("policy_capacity_unavailable") => ApiError::PolicyCapacityUnavailable {
             retry_after: retry_after_header,
@@ -139,16 +109,6 @@ fn try_parse_retry_delay(err: &Error) -> Option<Duration> {
         }
     }
     None
-}
-
-fn cyber_policy_fallback_message() -> String {
-    "This request has been flagged for possible cybersecurity risk.".to_string()
-}
-
-fn cyber_policy_message(message: Option<String>) -> String {
-    message
-        .filter(|message| !message.trim().is_empty())
-        .unwrap_or_else(cyber_policy_fallback_message)
 }
 
 fn rate_limit_regex() -> &'static regex_lite::Regex {

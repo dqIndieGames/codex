@@ -108,12 +108,6 @@ fn runtime_catalog_disables_web_search_without_overriding_review_models() {
                 "global.openai.gpt-6-sol",
                 None,
                 false,
-                Some(MultiAgentVersion::V2),
-            ),
-            (
-                "global.openai.gpt-6-sol",
-                None,
-                false,
                 Some(MultiAgentVersion::V1),
             ),
             (
@@ -166,12 +160,6 @@ fn runtime_catalog_disables_web_search_without_overriding_review_models() {
             ),
             (
                 "us.openai.gpt-6-astra",
-                None,
-                false,
-                Some(MultiAgentVersion::V2),
-            ),
-            (
-                "us.openai.gpt-6-sol",
                 None,
                 false,
                 Some(MultiAgentVersion::V2),

@@ -64,6 +64,7 @@ fn map_api_error_with_mode(err: ApiError, mode: HttpErrorMode) -> CodexErr {
         | ApiError::ContentFilter
         | ApiError::ResponseIncomplete(_)
         | ApiError::ContextWindowExceeded
+        | ApiError::SpendLimitExceeded(_)
         | ApiError::QuotaExceeded
         | ApiError::UsageNotIncluded
         | ApiError::SessionBudgetExceeded
@@ -162,6 +163,9 @@ fn map_api_error_details(err: ApiError, mode: HttpErrorMode) -> CodexErr {
         ApiError::ResponseFailed(error) => map_api_error_with_mode(*error, mode).with_response_failed(),
         ApiError::WithRetryAfter { error, .. } => map_api_error_with_mode(*error, mode),
         ApiError::ContextWindowExceeded => CodexErr::ContextWindowExceeded,
+        ApiError::SpendLimitExceeded(scope) => {
+            CodexErrorDetails::APISpendLimitExceeded(scope).into()
+        }
         ApiError::QuotaExceeded => CodexErr::QuotaExceeded,
         ApiError::UsageNotIncluded => CodexErr::UsageNotIncluded,
         ApiError::SessionBudgetExceeded => CodexErr::SessionBudgetExceeded,
@@ -390,8 +394,6 @@ fn map_api_error_details(err: ApiError, mode: HttpErrorMode) -> CodexErr {
                                 Some(
                                     "insufficient_quota"
                                         | "credit_balance_exhausted"
-                                        | "organization_spend_limit_exceeded"
-                                        | "project_spend_limit_exceeded"
                                         | "organization_usage_limit_exceeded"
                                 )
                             )

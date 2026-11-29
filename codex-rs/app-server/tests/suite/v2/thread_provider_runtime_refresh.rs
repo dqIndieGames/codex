@@ -579,7 +579,7 @@ async fn thread_provider_runtime_refresh_all_loaded_keeps_failed_threads_empty_f
 }
 
 #[tokio::test]
-async fn provider_runtime_refresh_updates_force_priority_and_fast_mode() -> Result<()> {
+async fn provider_runtime_refresh_preserves_selected_fast_despite_legacy_force_key() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     write_models_cache(codex_home.path())?;
@@ -630,18 +630,13 @@ async fn provider_runtime_refresh_updates_force_priority_and_fast_mode() -> Resu
         "expected another Responses request after provider runtime refresh"
     );
     let refreshed_body = &bodies_after_refresh[bodies_before_refresh.len()];
-    assert!(
-        !refreshed_body
-            .as_object()
-            .expect("request body should be an object")
-            .contains_key("service_tier"),
-        "request after refresh should not keep stale priority service tier: {refreshed_body}"
-    );
+    // 功能清单 4.4：磁盘旧 force 键及 provider 刷新均不能更改会话选择。
+    assert_eq!(refreshed_body["service_tier"], first_body["service_tier"]);
     Ok(())
 }
 
 #[tokio::test]
-async fn provider_runtime_refresh_enables_fast_mode_for_next_turn() -> Result<()> {
+async fn provider_runtime_refresh_does_not_enable_fast_for_next_turn() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     let model = service_tier_model_id()?;
@@ -699,11 +694,7 @@ async fn provider_runtime_refresh_enables_fast_mode_for_next_turn() -> Result<()
         "expected another Responses request after provider runtime refresh"
     );
     let refreshed_body = &bodies_after_refresh[bodies_before_refresh.len()];
-    assert_eq!(
-        refreshed_body["service_tier"].as_str(),
-        Some("priority"),
-        "request after refresh should use fast service tier from refreshed fast_mode: {refreshed_body}"
-    );
+    assert_eq!(refreshed_body.get("service_tier"), first_body.get("service_tier"));
     Ok(())
 }
 

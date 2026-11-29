@@ -54,11 +54,6 @@ ROOT_PROVIDER_KEY_RE = re.compile(
     r"^(?P<indent>\s*)(?P<key>base_url|experimental_bearer_token|requires_openai_auth)\s*="
 )
 ROOT_PROVIDER_NAME_KEY_RE = re.compile(r"^(?P<indent>\s*)name\s*=")
-ROOT_SCALAR_KEY_RE = re.compile(
-    r"^(?P<indent>\s*)(?P<key>force_service_tier_priority|service_tier)\s*="
-)
-FEATURES_KEY_RE = re.compile(r"^(?P<indent>\s*)(?P<key>fast_mode)\s*=")
-
 
 def configure_win32_prototypes(kernel32_dll: Any, user32_dll: Any) -> None:
     lp_dword = ctypes.POINTER(wintypes.DWORD)
@@ -691,96 +686,6 @@ def rewrite_provider_runtime_section(
     return updated_text
 
 
-def rewrite_root_scalar_fields(
-    raw_text: str,
-    fields: dict[str, Any],
-) -> str:
-    if not fields:
-        return raw_text
-    lines = raw_text.splitlines(keepends=True)
-    newline = detect_newline(raw_text)
-    seen_keys: set[str] = set()
-    output: list[str] = []
-    insert_index = 0
-
-    for line in lines:
-        if table_header_name(line) is not None or array_table_header_name(line) is not None:
-            break
-        insert_index += 1
-
-    for index, line in enumerate(lines):
-        match = ROOT_SCALAR_KEY_RE.match(line)
-        if match is not None and match.group("key") in fields and index < insert_index:
-            key = match.group("key")
-            seen_keys.add(key)
-            output.append(f"{match.group('indent')}{key} = {toml_quote_value(fields[key])}{newline}")
-        else:
-            output.append(line)
-
-    additions = [
-        f"{key} = {toml_quote_value(value)}{newline}"
-        for key, value in fields.items()
-        if key not in seen_keys
-    ]
-    if additions:
-        output[insert_index:insert_index] = additions
-    updated_text = "".join(output)
-    try:
-        tomllib.loads(updated_text)
-    except tomllib.TOMLDecodeError as exc:
-        raise RuntimeError("config.toml 结构不支持自动写回") from exc
-    return updated_text
-
-
-def rewrite_features_fields(raw_text: str, fields: dict[str, Any]) -> str:
-    if not fields:
-        return raw_text
-    lines = raw_text.splitlines(keepends=True)
-    newline = detect_newline(raw_text)
-    try:
-        start_index, end_index = find_table_bounds(lines, "features")
-    except RuntimeError:
-        insertion = ["[features]" + newline] + [
-            f"{key} = {toml_quote_value(value)}{newline}" for key, value in fields.items()
-        ]
-        if lines and lines[-1].strip():
-            insertion.insert(0, newline)
-        updated_text = "".join(lines + insertion)
-        try:
-            tomllib.loads(updated_text)
-        except tomllib.TOMLDecodeError as exc:
-            raise RuntimeError("config.toml 结构不支持自动写回") from exc
-        return updated_text
-
-    prefix_lines = lines[: start_index + 1]
-    if prefix_lines and not prefix_lines[-1].endswith(("\n", "\r")):
-        prefix_lines[-1] = prefix_lines[-1] + newline
-    body_lines = lines[start_index + 1 : end_index]
-    seen_keys: set[str] = set()
-    updated_body_lines: list[str] = []
-
-    for line in body_lines:
-        match = FEATURES_KEY_RE.match(line)
-        if match is not None and match.group("key") in fields:
-            key = match.group("key")
-            seen_keys.add(key)
-            updated_body_lines.append(
-                f"{match.group('indent')}{key} = {toml_quote_value(fields[key])}{newline}"
-            )
-        else:
-            updated_body_lines.append(line)
-
-    for key, value in fields.items():
-        if key not in seen_keys:
-            updated_body_lines.append(f"{key} = {toml_quote_value(value)}{newline}")
-    updated_text = "".join(prefix_lines + updated_body_lines + lines[end_index:])
-    try:
-        tomllib.loads(updated_text)
-    except tomllib.TOMLDecodeError as exc:
-        raise RuntimeError("config.toml 结构不支持自动写回") from exc
-    return updated_text
-
-
 def atomic_write_utf8(path: Path, content: str) -> None:
     temp_fd, temp_name = tempfile.mkstemp(
         prefix=f"{path.name}.",
@@ -908,16 +813,6 @@ def apply_selected_provider_to_config(
     target_bearer_token = normalize_string(target_provider.get("experimental_bearer_token"))
     target_requires_openai_auth = bool(target_provider.get("requires_openai_auth"))
     target_display_name = normalize_string(target_provider.get("name")) or current_model_provider_id
-    source_force_service_tier_priority = bool(
-        payload.get("force_service_tier_priority", True)
-    )
-    source_service_tier = normalize_string(payload.get("service_tier"))
-    features = payload.get("features")
-    source_fast_mode = bool(features.get("fast_mode")) if isinstance(features, dict) else False
-    root_scalar_fields = {
-        "force_service_tier_priority": source_force_service_tier_priority,
-        **({"service_tier": source_service_tier} if source_service_tier is not None else {}),
-    }
     provider_runtime_changed = not (
         target_base_url == source_base_url
         and target_bearer_token == source_bearer_token
@@ -936,8 +831,6 @@ def apply_selected_provider_to_config(
                 source_requires_openai_auth,
                 source_display_name,
             )
-        updated_text = rewrite_root_scalar_fields(updated_text, root_scalar_fields)
-        updated_text = rewrite_features_fields(updated_text, {"fast_mode": source_fast_mode})
     except RuntimeError as exc:
         return {
             "ok": False,

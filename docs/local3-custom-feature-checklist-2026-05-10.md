@@ -23,13 +23,13 @@
 
 5. **跨 provider 继续历史会话。** 历史入口默认可发现不同 provider 的旧会话；继续旧线程时使用当前顶层 provider，无法换绑时明确提示仍在使用旧 provider。
 
-6. **全局优先服务层。** 默认使用 priority；顶层显式关闭后恢复官方 Fast / Flex / None 映射，profile 内同名设置不生效。
+6. **Fast 与服务层跟随官方。** 取消 local3 全局强制 priority；Fast 的可用条件、默认值和开关行为遵循对应官方版本，同一会话可按官方方式开启或关闭，后续请求使用生效后的选择，详见 4.4。
 
 7. **默认日志降噪。** Windows App、app-server 和 TUI 默认减少日志；analytics、feedback、log_db 默认关闭，仍允许显式开启。
 
 8. **批量优化与历史安全。** 默认开启会话记录批量写盘和 app-server 高频通知合并，保持回答、用量、改动、计划及命令状态及时更新，崩溃恢复可靠，并保留关闭开关。
 
-9. **Provider 刷新覆盖全部入口。** 地址、token、优先服务层和 fast mode 有效配置变化后，刷新 app-server、已打开会话、exec、subagent 和 agent_jobs 等运行入口。
+9. **Provider 刷新覆盖全部入口。** 地址、token 有效配置变化后，刷新 app-server、已打开会话、exec、subagent 和 agent_jobs 等运行入口；Fast 与服务层的选择、更新和继承按 4.4 执行。
 
 10. **Provider 刷新无需等待报错。** 配置变化后，下一次请求使用新配置；地址或凭据变化会中断旧连接及其等待、重试，并重新建立连接，同地址换 token 也生效。
 
@@ -452,8 +452,8 @@ HTTP request retry 和 stream / WS reconnect 是不同链路。调整其中一�
 
 - `base_url`
 - `experimental_bearer_token`
-- `force_service_tier_priority`
-- fast mode 相关有效配置
+
+Fast 与服务层的配置生效、会话同步和继承按 4.4 执行。
 
 刷新入口：
 
@@ -533,14 +533,19 @@ IFEO、wrapper、runtime selector 或 Windows App 可能重定向实际 exe。�
 - 不要全局丢弃 AuthManager 引用，否则移除 token 后无法恢复原认证。
 - 即使全局保存了 ChatGPT token、API key、account id 或 FedRAMP 状态，隔离请求也不能夹带其派生 header。
 
-### 4.4 全局优先服务层
+### 4.4 Fast 与服务层跟随官方
 
-| 顶层设置 | 行为 |
-|---|---|
-| 未配置或开启 | 统一使用 priority |
-| 显式关闭 | Fast → priority；Flex → flex；None → unset |
+Fast 与服务层按维护版本对应的官方实现执行。本次官方对照基线为 `rust-v0.172.0`（提交 `3d86e43b075adeba2193ec5c22ac92f55afd82e6`）；后续升级按目标官方版本复核。
 
-profile 内同名设置不生效。Provider refresh 必须同步会话配置及活动回合的有效服务层、fast mode 设置；刷新后的下一次 sampling、重试或压缩请求均使用新值，不能继续读取旧回合快照。已发送请求不追溯修改。
+取消 local3 的 `force_service_tier_priority` 配置能力，以及请求构造、运行时刷新和子代理继承中的强制 priority 覆盖；旧配置键不再参与服务层决策，后续合并不得恢复该定制。
+
+- 功能可用性、默认值、配置优先级、模型能力判断、持久化及恢复均遵循官方规则，不额外固定默认开启或关闭。
+- 在官方支持的条件和时机下，同一会话可开启、关闭并再次开启 Fast；切换生效后的请求使用新选择，无需重启或新建会话，已发送请求不追溯修改。
+- 区分 `features.fast_mode` 的功能可用性与 `service_tier` 的当前选择；未选择、显式标准及 Fast 状态按官方语义处理，不把显式关闭改成采用模型默认 Fast。
+- Fast 正常选中时允许官方使用 `priority`；Flex、标准模式和其他官方服务层保留各自规则。
+- Provider 刷新及 sampling、重试、压缩、exec、subagent、agent_jobs 等入口不得额外强制 priority；服务层选择、更新和继承遵循官方规则，不让旧强制状态或快照覆盖已生效选择。
+
+**状态｜2026-11-28：**强制 priority 的配置、请求、provider 刷新、子代理继承及 tray 写回链路已移除；正在升级至官方 `0.172.0`，真实候选的同会话 Fast 开关和实际请求验收尚未完成。
 
 ## 五、历史会话与账号认证
 
@@ -942,7 +947,7 @@ app-server stderr 默认不输出：
 - **减少等待：**超时测试优先使用已有短配置。首次建立等待行为证据，或等待解析、计时及相关调用链变化时，按3.1用真实时间验证受影响场景；首次证据包含 `Retry-After: 2`、`10`、`30` 和无有效建议时的 `10s`。后续只补受影响或缺失项，默认10秒等待复用固定 WS 快测。不验证等待时长的场景可使用协议已支持的有效 `Retry-After: 0`，但不能据此证明等待时长正确。不修改产品计时、失败次数或通过标准来提速。
 - **按风险补测：**每个验收点默认一轮；只有新改动、失败或明确未解决风险才追加。逻辑检查本轮 artifact 的黑盒行为、实际请求和持久化结果。
 - **真实视觉验收：**涉及终端标题、重试、压缩、完成、取消或 question 回答状态时，运行本轮 artifact 的真实 TUI，固定窗口尺寸并等待目标状态及重绘完成，再截图并实际打开检查目标状态、输入内容和画面四边；标题验收必须包含真实窗口标题栏或标签页标题。故障注入只统计目标用户请求，不混入后台标题请求。日志、OCR、OSC 输出或快照测试不能替代读图，本机 GUI 验证不得抢占用户当前桌面前台。
-- **本轮专项：**覆盖活动请求中刷新、同地址换 token、当前回合服务层切换、压缩失败后的历史保护，以及默认无限、有限和零重试预算；与图片修复共用流程时，同时执行第六节验收。
+- **本轮专项：**覆盖活动请求中刷新、同地址换 token、同会话 Fast 开关与实际请求一致性、压缩失败后的历史保护，以及默认无限、有限和零重试预算；与图片修复共用流程时，同时执行第六节验收。
 - **避免重复：**Release 回下载后，ZIP 和 exe 哈希均与已验证 artifact 一致时，仅检查版本和帮助，不重跑整套快测。
 - **如实记录：**区分通过、失败和本次未执行；快测通过不能写成全部功能完整实测通过。
 
@@ -970,7 +975,7 @@ app-server stderr 默认不输出：
 | 旁路边界 | `/models`、文件 URL 生成不强制套主链 retry；鉴权隔离和安全错误提示仍检查 |
 | Provider 刷新 | app-server、TUI / console、exec、当前及新 subagent、agent_jobs、tray、无实例；无报错刷新、同地址换 token、换地址、重试中刷新及各 scope |
 | Provider token | 有 / 无 token 双向切换、空值、与 `env_key` 同时配置、全局登录态存在；覆盖聊天、压缩、realtime、HTTP / WS、`/models` 和刷新后请求 |
-| 服务层 | 顶层未配、开启、关闭；Fast / Flex / None；profile 不覆盖，刷新后生效 |
+| 服务层 | 在官方支持条件下，同一会话执行关闭→开启→关闭→再次开启，核对真实界面、有效状态及后续实际请求；关闭后不得被旧 hook、刷新快照或旧配置键强制为 priority。默认值、配置优先级、Flex、持久化及恢复按 4.4 和对应官方规则；按 8.4 仅验证本轮受影响入口。 |
 | 历史会话恢复 | 历史列表、最近会话、resume 选择器 / 最近会话、deep link、已加载线程；下一请求使用当前 provider；fork 选择范围仍按当前 provider 过滤 |
 | 多账号 | 默认及两个命名账号、中文名、非法名、并发、API key / ChatGPT、登录 / 状态 / 刷新 / 登出、TUI / embedded app-server、共享 daemon 和拒绝入口 |
 | 多账号请求一致性 | 同条件比较默认与命名账号的实际请求；覆盖真实启动路径、HTTP／WS、认证隔离及非认证字段一致性。遥测、MCP、401、并发和旧后台状态按改动范围补测，执行 8.4 的快速验证规则 |
@@ -1025,7 +1030,7 @@ requires_openai_auth = true
 - `supports_websockets = true` 表示启用 WS。
 - 当前 provider 未显式配置 `stream_idle_timeout_ms`，按当前实现使用默认 300 秒。
 - 当前 provider 未显式配置 `websocket_connect_timeout_ms`，按当前实现使用默认 15 秒。
-- 顶层显式关闭 priority 强制映射及 fast mode，与第四节允许显式关闭的规则一致。
+- 上述 `force_service_tier_priority = false` 仅为旧版配置记录，按 4.4 取消该强制能力，不再作为现行配置建议。`fast_mode = false` 只记录当时的功能开关，不代表当前配置或本次目标；现行 Fast 行为见 4.4。
 
 当前代码的 WS 握手使用：
 

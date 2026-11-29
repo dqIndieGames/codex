@@ -388,7 +388,7 @@ experimental_bearer_token = "old-token"
             self.assertIn('service_tier = "fast"', updated)
             self.assertIn("fast_mode = true", updated)
 
-    def test_apply_provider_fallback_writes_speed_fields_when_provider_runtime_matches(self) -> None:
+    def test_apply_provider_fallback_does_not_add_speed_fields_when_provider_runtime_matches(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             codex_home = Path(tempdir)
             registry_dir = codex_home / TRAY.APP_SERVERS_DIR_NAME
@@ -468,8 +468,10 @@ experimental_bearer_token = "new-token"
             updated = config_path.read_text(encoding="utf-8")
             self.assertIn('base_url = "https://api.saki.example/v1"', updated)
             self.assertIn('experimental_bearer_token = "new-token"', updated)
-            self.assertIn("force_service_tier_priority = true", updated)
-            self.assertIn("fast_mode = false", updated)
+            # 功能清单 4.4：provider 写回仅修改 provider，不新增任何服务层选择。
+            self.assertNotIn("force_service_tier_priority", updated)
+            self.assertNotIn("service_tier", updated)
+            self.assertNotIn("fast_mode", updated)
 
     def test_apply_provider_does_not_treat_legacy_refresh_as_success_when_smart_apply_failed(
         self,

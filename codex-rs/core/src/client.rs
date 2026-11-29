@@ -36,8 +36,11 @@ use std::sync::atomic::Ordering;
 
 use arc_swap::ArcSwap;
 
+mod response_delivery;
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
+
+use response_delivery::ResponseDelivery;
 
 use crate::CodexResponsesHeaders;
 use crate::PromptCacheKey;
@@ -86,15 +89,16 @@ use codex_login::default_client::add_originator_header;
 use codex_otel::SessionTelemetry;
 use codex_otel::WEBSOCKET_CONTINUATION_COUNT_METRIC;
 use codex_otel::current_span_w3c_trace_context;
+use codex_otel::inject_span_w3c_trace_headers;
 use codex_protocol::ItemIdGenerator;
 use codex_protocol::ResponseItemId;
 use codex_protocol::auth::AuthMode;
 
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
-use codex_protocol::config_types::ServiceTier;
 use codex_protocol::config_types::Verbosity as VerbosityConfig;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::models::ToolResultBody;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::protocol::AuthRecoveryEvent;
@@ -133,12 +137,15 @@ use crate::attestation::X_OAI_ATTESTATION_HEADER;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
 use crate::client_common::ResponseStream;
+use crate::client_common::SamplingStream;
 use crate::context::BaseInstructionsFragment;
 use crate::context::ContextualUserFragment;
 use crate::cyber_access_program;
 use crate::feedback_tags;
 use crate::responses_metadata::CodexResponsesMetadata;
+use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::responses_metadata::subagent_header_value;
+use crate::session::turn_context::TurnContext;
 use crate::util::emit_feedback_auth_recovery_tags;
 use codex_feedback::FeedbackRequestTags;
 use codex_feedback::emit_feedback_request_tags_with_auth_env;
@@ -251,9 +258,6 @@ struct ModelClientState {
     provider: ArcSwap<ModelProviderHandle>,
     provider_runtime_generation: AtomicU64,
     provider_runtime_changed: tokio::sync::watch::Sender<u64>,
-    runtime_service_tier: StdMutex<Option<Option<String>>>,
-    force_service_tier_priority: AtomicBool,
-
     item_id_generator: ItemIdGenerator,
     workspace_routing: WorkspaceRoutingContext,
     auth_env_telemetry: AuthEnvTelemetry,
@@ -330,6 +334,55 @@ enum ClientRouting {
     ConfiguredProvider,
 }
 
+pub(crate) fn is_local_connector_result_gateway(base_url: &str) -> bool {
+    let url = base_url.strip_suffix('/').unwrap_or(base_url);
+    matches!(
+        url,
+        codex_model_provider_info::CHATGPT_CODEX_BASE_URL
+            | "https://chatgpt-staging.com/backend-api/codex"
+    )
+}
+
+#[derive(Debug, PartialEq)]
+struct ResultBodyDestination {
+    owner: AuthOwner,
+}
+
+fn sampling_result_destination(
+    setup: &CurrentClientSetup,
+    include_internal: bool,
+    responses_headers: &ApiHeaderMap,
+) -> Option<ResultBodyDestination> {
+    if !include_internal
+        || !responses_headers.is_empty()
+        || setup
+            .api_provider
+            .query_params
+            .as_ref()
+            .is_some_and(|params| !params.is_empty())
+    {
+        return None;
+    }
+    let owner = setup
+        .auth_owner
+        .as_ref()
+        .filter(|owner| owner.is_current())?
+        .clone();
+    let headers = &setup.api_provider.headers;
+    (matches!(
+        setup.auth.as_ref(),
+        Some(CodexAuth::Chatgpt(_) | CodexAuth::ChatgptAuthTokens(_))
+    ) && is_local_connector_result_gateway(&setup.api_provider.base_url)
+        && headers.keys().all(|name| {
+            matches!(
+                name.as_str(),
+                codex_model_provider::ACCOUNT_ROUTING_HEADER
+                    | codex_model_provider_info::RESIDENCY_HEADER_NAME
+            ) || ExecutedToolCalls::is_result_body_provider_header(name.as_str())
+        }))
+    .then_some(ResultBodyDestination { owner })
+}
+
 #[derive(Clone, Copy)]
 struct RequestRouteTelemetry {
     endpoint: &'static str,
@@ -362,6 +415,7 @@ pub struct ModelClient {
     http_client_factory: HttpClientFactory,
     restored_history: bool,
     request_contributors: Vec<Arc<dyn codex_extension_api::ModelRequestContributor>>,
+    budget_policy: Option<crate::rollout_budget::ThreadBudgetPolicy>,
     executed_tool_calls: Option<ExecutedToolCalls>,
     // Resolved once when the session is created, like other session feature flags.
     api_key_cyber_access_programs: cyber_access_program::ApiKeyCyberAccessPrograms,
@@ -436,7 +490,7 @@ struct WebsocketSession {
     /// Owner of the cached state, including before a connection is opened.
     auth_owner: Option<AuthOwner>,
     connection_key: Option<ResponsesConnectionKey>,
-    last_request: Option<ResponsesApiRequest>,
+    last_request: Option<Arc<ResponsesApiRequest>>,
     last_response_rx: Option<oneshot::Receiver<LastResponse>>,
     last_response_from_untraced_warmup: bool,
     connection_reused: StdMutex<bool>,
@@ -488,6 +542,7 @@ impl NonIncrementalReason {
 // This is intentionally not a `PartialEq` implementation: request equality includes `input` and
 // `client_metadata`, while websocket reuse compares input and late tool-result metadata separately.
 // Access programs are authorized per response, including continuations, without replaying input.
+// Request country is also per response and travels on every continuation.
 // Keep the destructuring exhaustive so new request fields require an explicit reuse decision.
 fn responses_request_properties_mismatch(
     previous: &ResponsesApiRequest,
@@ -510,6 +565,7 @@ fn responses_request_properties_mismatch(
         text: previous_text,
         client_metadata: _,
         access_programs: _,
+        request_country: _,
     } = previous;
     let ResponsesApiRequest {
         model: current_model,
@@ -528,6 +584,7 @@ fn responses_request_properties_mismatch(
         text: current_text,
         client_metadata: _,
         access_programs: _,
+        request_country: _,
     } = current;
 
     // Stream options control delivery for this response, not the context
@@ -612,8 +669,16 @@ impl WebsocketSession {
     }
 }
 
+/// Generation settings shared by HTTP and WebSocket, including transport fallback.
+#[derive(Clone)]
+pub(crate) struct SamplingOptions {
+    pub(crate) reasoning_effort: Option<ReasoningEffortConfig>,
+    pub(crate) reasoning_summary: ReasoningSummaryConfig,
+    pub(crate) service_tier: Option<String>,
+}
+
 enum WebsocketStreamOutcome {
-    Stream(ResponseStream),
+    Stream(Box<OpenedModelResponse>),
 }
 
 /// Result of opening a WebRTC Realtime call.
@@ -681,8 +746,6 @@ impl ModelClient {
                 }),
                 provider_runtime_generation: AtomicU64::new(0),
                 provider_runtime_changed: tokio::sync::watch::channel(0).0,
-                runtime_service_tier: StdMutex::new(None),
-                force_service_tier_priority: AtomicBool::new(true),
                 item_id_generator,
                 workspace_routing,
                 auth_env_telemetry,
@@ -710,6 +773,7 @@ impl ModelClient {
             http_client_factory,
             restored_history: false,
             request_contributors,
+            budget_policy: None,
             executed_tool_calls: None,
             api_key_cyber_access_programs:
                 cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider,
@@ -719,6 +783,14 @@ impl ModelClient {
 
     pub(crate) fn with_executed_tool_calls(mut self, recorder: ExecutedToolCalls) -> Self {
         self.executed_tool_calls = Some(recorder);
+        self
+    }
+
+    pub(crate) fn with_budget_policy(
+        mut self,
+        policy: crate::rollout_budget::ThreadBudgetPolicy,
+    ) -> Self {
+        self.budget_policy = Some(policy);
         self
     }
 
@@ -732,17 +804,6 @@ impl ModelClient {
         self.restored_history = restored_history;
         self
     }
-
-    pub(crate) fn with_force_service_tier_priority(
-        self,
-        force_service_tier_priority: bool,
-    ) -> Self {
-        self.state
-            .force_service_tier_priority
-            .store(force_service_tier_priority, Ordering::Relaxed);
-        self
-    }
-
 
     pub(crate) fn with_session_context(
         mut self,
@@ -865,25 +926,11 @@ impl ModelClient {
         Arc::new(move || client.current_provider_runtime_generation() == runtime_generation)
     }
 
-    pub(crate) fn set_runtime_service_tier(&self, service_tier: Option<String>) {
-        *self.state.runtime_service_tier.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(service_tier);
-    }
-
     pub(crate) fn provider_runtime_receiver(&self) -> tokio::sync::watch::Receiver<u64> {
         self.state.provider_runtime_changed.subscribe()
     }
 
-    pub(crate) fn refresh_provider_runtime(
-        &self,
-        provider: SharedModelProvider,
-        force_service_tier_priority: bool,
-        service_tier: Option<String>,
-    ) {
-        self.state
-            .force_service_tier_priority
-            .store(force_service_tier_priority, Ordering::Relaxed);
-        *self.state.runtime_service_tier.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(service_tier);
+    pub(crate) fn refresh_provider_runtime(&self, provider: SharedModelProvider) {
         self.state.provider.store(Arc::new(ModelProviderHandle {
             provider,
         }));
@@ -1391,19 +1438,17 @@ impl ModelClient {
             &prompt.output_schema,
             prompt.output_schema_strict,
         );
-        let service_tier = self.state.runtime_service_tier.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or(service_tier);
-        let service_tier = if self.state.force_service_tier_priority.load(Ordering::Relaxed) {
-            Some(ServiceTier::Fast.request_value().to_string())
-        } else {
-            model_info.service_tier_for_request(service_tier)
-        }.filter(|tier| {
+        let service_tier = model_info.service_tier_for_request(service_tier).filter(|tier| {
             !self.current_provider().info().is_amazon_bedrock()
                 || model_info.service_tiers.iter().any(|supported| supported.id == *tier)
         });
         if !include_internal {
+            let captures_result_bodies = self.captures_result_bodies();
             for item in &mut input {
                 item.clear_tool_result_metadata();
+                if captures_result_bodies {
+                    item.clear_tool_result_ids();
+                }
             }
         }
         let client_metadata = responses_metadata.client_metadata(include_internal);
@@ -1426,8 +1471,17 @@ impl ModelClient {
             text,
             client_metadata: Some(client_metadata),
             access_programs: None,
+            request_country: Default::default(),
         };
         Ok(request)
+    }
+
+    fn check_generation_start(&self, metadata: &CodexResponsesMetadata) -> Result<()> {
+        if let Some(policy) = &self.budget_policy {
+            let _ = metadata;
+            policy.check_start()?;
+        }
+        Ok(())
     }
 
     fn prepare_response_items_for_request(&self, input: &mut [ResponseItem]) {
@@ -1497,6 +1551,48 @@ impl ModelClient {
             self.http_client_factory.clone(),
         )
         .await
+    }
+
+    fn prepared_prompt_for_trace(
+        &self,
+        attempt: &InferenceTraceAttempt,
+        prompt: &Arc<Prompt>,
+    ) -> Arc<Prompt> {
+        let mut prepared = Arc::clone(prompt);
+        if attempt.is_enabled()
+            && let Some(recorder) = &self.executed_tool_calls
+        {
+            recorder.scope_request_metadata_with(|| &mut Arc::make_mut(&mut prepared).input);
+        }
+        prepared
+    }
+
+    fn captures_result_bodies(&self) -> bool {
+        self.executed_tool_calls
+            .as_ref()
+            .is_some_and(ExecutedToolCalls::captures_result_bodies)
+    }
+
+    /// Collect bodies only after selecting the inference credentials and the physical input.
+    fn sampling_result_bodies(
+        &self,
+        metadata: &CodexResponsesMetadata,
+        destination: Option<&ResultBodyDestination>,
+        input: &[ResponseItem],
+    ) -> Vec<(usize, usize, Arc<ToolResultBody>)> {
+        if matches!(metadata.request_kind, Some(CodexResponsesRequestKind::Turn))
+            && let Some(turn_id) = metadata.turn_id.as_deref()
+            && let Some(turn) = self
+                .executed_tool_calls
+                .as_ref()
+                .and_then(|calls| calls.result_body_turn(turn_id))
+        {
+            let Some(destination) = destination else {
+                return Vec::new();
+            };
+            return turn.for_input(input, &destination.owner);
+        }
+        Vec::new()
     }
 
     fn responses_headers(&self, auth: Option<&CodexAuth>, model: &str) -> ApiHeaderMap {
@@ -1606,6 +1702,7 @@ impl ModelClient {
     ) -> std::result::Result<ApiWebSocketConnection, ApiError> {
         let mut headers = self.build_websocket_headers(responses_metadata).await;
         headers.extend(responses_headers.clone());
+        inject_span_w3c_trace_headers(&tracing::Span::current(), &mut headers);
         if let Some(affinity) = parent_routing_affinity {
             let uri = api_provider
                 .websocket_url_for_path(RESPONSES_PATH)
@@ -1852,6 +1949,7 @@ impl<'a> ResponsesHttpExecutor<'a> {
                 headers
             },
             compression,
+            tool_results: Vec::new(),
             turn_state: Some(Arc::clone(turn_state)),
         }
     }
@@ -2162,15 +2260,13 @@ impl ResponsesHttpExecutor<'_> {
         turn_state: &Arc<OnceLock<String>>,
         expected_auth_owner: Option<AuthOwner>,
         event_sender: Option<&Sender<ProtocolEvent>>,
-        prompt: &Prompt,
+        prompt: &Arc<Prompt>,
         model_info: &ModelInfo,
         session_telemetry: &SessionTelemetry,
-        effort: Option<ReasoningEffortConfig>,
-        summary: ReasoningSummaryConfig,
-        service_tier: Option<String>,
+        sampling: SamplingOptions,
         responses_metadata: &CodexResponsesMetadata,
         inference_trace: &InferenceTraceContext,
-    ) -> Result<ResponseStream> {
+    ) -> Result<OpenedModelResponse> {
         let auth_manager = self.client.current_provider().auth_manager();
         let mut auth_recovery = auth_manager
             .as_ref()
@@ -2197,6 +2293,11 @@ impl ResponsesHttpExecutor<'_> {
             let responses_headers = self
                 .client
                 .responses_headers(client_setup.auth.as_ref(), &model_info.slug);
+            let result_body_destination = sampling_result_destination(
+                &client_setup,
+                include_internal && self.client.captures_result_bodies(),
+                &responses_headers,
+            );
             tracing::Span::current().record("api.path", "/responses");
             let transport = client_setup.http_transport("/responses")?;
             let request_auth_context = AuthRequestTelemetryContext::new(
@@ -2240,9 +2341,9 @@ impl ResponsesHttpExecutor<'_> {
             let mut request = self.client.build_responses_request(
                 prompt,
                 model_info,
-                effort.clone(),
-                summary,
-                service_tier.clone(),
+                sampling.reasoning_effort.clone(),
+                sampling.reasoning_summary,
+                sampling.service_tier.clone(),
                 responses_metadata,
                 include_internal,
             )?;
@@ -2250,6 +2351,9 @@ impl ResponsesHttpExecutor<'_> {
                 if let Some(key) = request.prompt_cache_key.as_mut() {
                     *key = format!("{key}:retry-recovery:{recovery_generation}");
                 }
+            }
+            if self.client.uses_codex_backend(client_setup.auth.as_ref()) {
+                request.request_country = responses_metadata.request_country.clone();
             }
             self.client.set_guardian_metadata(
                 &mut request.client_metadata,
@@ -2277,8 +2381,12 @@ impl ResponsesHttpExecutor<'_> {
             )?;
             self.client
                 .validate_required_cyber_access_program(request.access_programs)?;
+            let history_ids = inference_trace.stripped_output_ids(&request.input);
             self.client
                 .prepare_response_items_for_request(&mut request.input);
+            if let Some(recorder) = &self.client.executed_tool_calls {
+                let _ = recorder.scope_request_metadata(&mut request.input);
+            }
             let request_session_telemetry =
                 session_telemetry_for_request(session_telemetry, &request);
             options.extra_headers.extend(responses_headers);
@@ -2294,6 +2402,7 @@ impl ResponsesHttpExecutor<'_> {
             {
                 continue;
             }
+            self.client.check_generation_start(responses_metadata)?;
             let interceptors = crate::model_request::prepare(
                 &self.client.request_contributors,
                 &thread_id,
@@ -2309,25 +2418,40 @@ impl ResponsesHttpExecutor<'_> {
                 }
                 request.input = input;
             }
-            inference_trace_attempt.record_started(&request);
             let client = ApiResponsesClient::new(
                 transport,
                 client_setup.api_provider,
                 client_setup.api_auth,
             )
             .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
-            let stream_result = client.stream_request(request, options).await;
+            options.tool_results = self.client.sampling_result_bodies(
+                responses_metadata,
+                result_body_destination.as_ref(),
+                &request.input,
+            );
+            let stream_result = client
+                .stream_request_with_observer(request, options, |wire| {
+                    inference_trace_attempt.record_started(
+                        wire.clone(),
+                        self.client
+                            .prepared_prompt_for_trace(&inference_trace_attempt, prompt),
+                        history_ids,
+                        || Ok(None),
+                    );
+                })
+                .await;
 
             match stream_result {
                 Ok(stream) => {
-                    return Ok(map_response_stream(
+                    return Ok(OpenedModelResponse {
                         stream,
-                        request_session_telemetry,
-                        inference_trace_attempt,
-                        &self.client.state,
+                        telemetry: request_session_telemetry,
+                        trace: inference_trace_attempt,
+                        client: Arc::clone(&self.client.state),
                         interceptors,
-                        /*last_response_tx*/ None,
-                    ));
+                        continuation: None,
+                        provider_runtime: self.client.provider_runtime_receiver(),
+                    });
                 }
                 Err(ApiError::Transport(unauthorized_transport))
                     if self
@@ -2404,12 +2528,10 @@ impl ModelClientSession {
     )]
     async fn stream_responses_websocket(
         &mut self,
-        prompt: &Prompt,
+        prompt: &Arc<Prompt>,
         model_info: &ModelInfo,
         session_telemetry: &SessionTelemetry,
-        effort: Option<ReasoningEffortConfig>,
-        summary: ReasoningSummaryConfig,
-        service_tier: Option<String>,
+        sampling: SamplingOptions,
         responses_metadata: &CodexResponsesMetadata,
         warmup: bool,
         request_trace: Option<W3cTraceContext>,
@@ -2445,6 +2567,11 @@ impl ModelClientSession {
             let responses_headers = self
                 .client
                 .responses_headers(client_setup.auth.as_ref(), &model_info.slug);
+            let result_body_destination = sampling_result_destination(
+                &client_setup,
+                include_internal && self.client.captures_result_bodies(),
+                &responses_headers,
+            );
             tracing::Span::current().record("api.path", "/responses");
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
@@ -2456,13 +2583,16 @@ impl ModelClientSession {
             let mut request = self.client.build_responses_request(
                 prompt,
                 model_info,
-                effort.clone(),
-                summary,
-                service_tier.clone(),
+                sampling.reasoning_effort.clone(),
+                sampling.reasoning_summary,
+                sampling.service_tier.clone(),
                 responses_metadata,
                 include_internal,
             )?;
             self.apply_route_recovery_to_request(&mut request);
+            if self.client.uses_codex_backend(client_setup.auth.as_ref()) {
+                request.request_country = responses_metadata.request_country.clone();
+            }
             if is_guardian_reviewer(&responses_headers) {
                 request.service_tier = None;
             }
@@ -2589,16 +2719,16 @@ impl ModelClientSession {
             } else {
                 inference_trace.start_attempt()
             };
-            if previous_response_id_from_untraced_warmup {
-                // The transport can reuse an untraced warmup response id and omit the
-                // already-sent input, but rollout replay needs the logical model-visible
-                // request rather than the compressed websocket delta.
-                inference_trace_attempt.record_started(&request);
-            }
-
             let (previous_response_id, mut incremental_items) = match continuation {
                 Some(continuation) => (Some(continuation.response_id), Some(continuation.items)),
                 None => (None, None),
+            };
+            // The full context captured after a warmup already carries the original IDs.
+            let history_ids = if previous_response_id_from_untraced_warmup {
+                Vec::new()
+            } else {
+                inference_trace
+                    .stripped_output_ids(incremental_items.as_deref().unwrap_or(&request.input))
             };
             let original_item_ids = if let Some(incremental_items) = &mut incremental_items {
                 self.client
@@ -2614,6 +2744,17 @@ impl ModelClientSession {
                     .prepare_response_items_for_request(&mut request.input);
                 Some(original_item_ids)
             };
+            let mut original_metadata = Vec::new();
+            if let Some(recorder) = &self.client.executed_tool_calls {
+                if let Some(items) = &mut incremental_items {
+                    let _ = recorder.scope_request_metadata(items);
+                }
+                // A continuation from a warmup also records the full context for rollout replay.
+                if incremental_items.is_none() || previous_response_id_from_untraced_warmup {
+                    original_metadata = recorder.scope_request_metadata(&mut request.input);
+                }
+            }
+            let mut request = Arc::new(request);
             let mut ws_payload = ResponseCreateWsRequest {
                 previous_response_id,
                 input: incremental_items.as_deref().unwrap_or(&request.input),
@@ -2622,7 +2763,7 @@ impl ModelClientSession {
                     Some(client_metadata),
                     request_trace.as_ref(),
                 ),
-                ..ResponseCreateWsRequest::from(&request)
+                ..ResponseCreateWsRequest::from(request.as_ref())
             };
             self.client.set_guardian_metadata(
                 &mut ws_payload.client_metadata,
@@ -2630,6 +2771,9 @@ impl ModelClientSession {
                 client_setup.auth.as_ref(),
                 &responses_headers,
             );
+            if !warmup {
+                self.client.check_generation_start(responses_metadata)?;
+            }
             let interceptors = crate::model_request::prepare(
                 &self.client.request_contributors,
                 &thread_id,
@@ -2648,9 +2792,12 @@ impl ModelClientSession {
                 let ResponsesWsRequest::ResponseCreate(payload) = &mut ws_request;
                 payload.input = input;
             }
-            if !previous_response_id_from_untraced_warmup {
-                inference_trace_attempt.record_started(&ws_request);
-            }
+            // A generate=false warmup can send [A]. An inference that reuses it sends
+            // only [B] (or []) with previous_response_id pointing to the warmup.
+            // Replay has no inference row for that ID. Keep the delta as sent and
+            // supply the full provider-formatted input so replay can recover A.
+            let warmup_request =
+                previous_response_id_from_untraced_warmup.then(|| Arc::clone(&request));
 
             let websocket_connection =
                 self.websocket_session.connection.as_ref().ok_or_else(|| {
@@ -2673,17 +2820,56 @@ impl ModelClientSession {
                     ),
                 ],
             );
+            // Prewarm selects the inference route but never carries private result bodies.
+            let result_body_destination = if warmup {
+                None
+            } else {
+                result_body_destination
+            };
+            let ResponsesWsRequest::ResponseCreate(payload) = &mut ws_request;
+            payload.tool_results = self.client.sampling_result_bodies(
+                responses_metadata,
+                result_body_destination.as_ref(),
+                payload.input,
+            );
             let stream_result = websocket_connection
-                .stream_request(
+                .stream_request_with_observer(
                     ws_request,
                     self.websocket_session.connection_reused(),
                     Some(Arc::clone(&self.turn_state)),
+                    |wire| {
+                        inference_trace_attempt.record_started(
+                            wire.clone(),
+                            self.client
+                                .prepared_prompt_for_trace(&inference_trace_attempt, prompt),
+                            history_ids,
+                            move || {
+                                #[derive(serde::Serialize)]
+                                struct WarmupContext<'a> {
+                                    input: &'a [ResponseItem],
+                                }
+                                warmup_request
+                                    .map(|r| serde_json::to_vec(&WarmupContext { input: &r.input }))
+                                    .transpose()
+                            },
+                        )
+                    },
                 )
                 .await;
             if let Some(original_item_ids) = original_item_ids {
-                for (item, original_item_id) in request.input.iter_mut().zip(original_item_ids) {
+                for (item, original_item_id) in Arc::make_mut(&mut request)
+                    .input
+                    .iter_mut()
+                    .zip(original_item_ids)
+                {
                     item.set_id(original_item_id);
                 }
+            }
+            if !original_metadata.is_empty() {
+                ExecutedToolCalls::restore_request_metadata(
+                    &mut Arc::make_mut(&mut request).input,
+                    original_metadata,
+                );
             }
             self.websocket_session.last_request = Some(request);
             self.websocket_session.last_response_from_untraced_warmup = warmup;
@@ -2698,16 +2884,17 @@ impl ModelClientSession {
                 err
             })?;
             let (last_response_tx, last_response_rx) = oneshot::channel();
-            let stream = map_response_stream(
-                stream_result,
-                request_session_telemetry,
-                inference_trace_attempt,
-                &self.client.state,
+            let stream = OpenedModelResponse {
+                stream: stream_result,
+                telemetry: request_session_telemetry,
+                trace: inference_trace_attempt,
+                client: Arc::clone(&self.client.state),
                 interceptors,
-                Some(last_response_tx),
-            );
+                continuation: Some(last_response_tx),
+                provider_runtime: self.client.provider_runtime_receiver(),
+            };
             self.websocket_session.last_response_rx = Some(last_response_rx);
-            return Ok(WebsocketStreamOutcome::Stream(stream));
+            return Ok(WebsocketStreamOutcome::Stream(Box::new(stream)));
         }
     }
 
@@ -2769,13 +2956,14 @@ impl ModelClientSession {
     #[allow(clippy::too_many_arguments)]
     pub async fn prewarm_websocket(
         &mut self,
-        prompt: &Prompt,
+        prompt: &Arc<Prompt>,
         model_info: &ModelInfo,
         session_telemetry: &SessionTelemetry,
         effort: Option<ReasoningEffortConfig>,
         summary: ReasoningSummaryConfig,
         service_tier: Option<String>,
         responses_metadata: &CodexResponsesMetadata,
+        reuse_response: bool,
     ) -> Result<()> {
         if !self.client.responses_websocket_enabled() {
             return Ok(());
@@ -2790,9 +2978,11 @@ impl ModelClientSession {
                 prompt,
                 model_info,
                 session_telemetry,
-                effort,
-                summary,
-                service_tier,
+                SamplingOptions {
+                    reasoning_effort: effort,
+                    reasoning_summary: summary,
+                    service_tier,
+                },
                 responses_metadata,
                 /*warmup*/ true,
                 current_span_w3c_trace_context(),
@@ -2800,7 +2990,15 @@ impl ModelClientSession {
             )
             .await
         {
-            Ok(WebsocketStreamOutcome::Stream(mut stream)) => {
+            Ok(WebsocketStreamOutcome::Stream(opened)) => {
+                if !reuse_response {
+                    // Keep the socket and its normalized images. Drop the continuation
+                    // before waiting so cancellation cannot expose the warm-up ID.
+                    self.websocket_session.last_response_rx = None;
+                    self.websocket_session.continuation_reset_reason =
+                        Some("restored_history_warmup");
+                }
+                let mut stream = (*opened).into_raw_stream()?;
                 // Wait for the v2 warmup request to complete before sending the first turn request.
                 while let Some(event) = stream.next().await {
                     match event {
@@ -2835,7 +3033,7 @@ impl ModelClientSession {
     /// branches.
     pub async fn stream(
         &mut self,
-        prompt: &Prompt,
+        prompt: &Arc<Prompt>,
         model_info: &ModelInfo,
         session_telemetry: &SessionTelemetry,
         effort: Option<ReasoningEffortConfig>,
@@ -2844,30 +3042,35 @@ impl ModelClientSession {
         responses_metadata: &CodexResponsesMetadata,
         inference_trace: &InferenceTraceContext,
     ) -> Result<ResponseStream> {
-        self.stream_with_transport(
-            prompt, model_info, session_telemetry, effort, summary, service_tier,
-            responses_metadata, inference_trace, false,
-        ).await
+        self.open_model_response(
+            prompt,
+            model_info,
+            session_telemetry,
+            SamplingOptions {
+                reasoning_effort: effort,
+                reasoning_summary: summary,
+                service_tier,
+            },
+            responses_metadata,
+            inference_trace,
+        )
+        .await?
+        .into_raw_stream()
     }
 
     pub(crate) fn responses_websocket_enabled(&self) -> bool {
         self.client.responses_websocket_enabled()
     }
 
-    /// `force_http` overrides one request; session-wide fallback uses `try_switch_fallback_transport`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn stream_with_transport(
+    pub(crate) async fn open_model_response(
         &mut self,
-        prompt: &Prompt,
+        prompt: &Arc<Prompt>,
         model_info: &ModelInfo,
         session_telemetry: &SessionTelemetry,
-        effort: Option<ReasoningEffortConfig>,
-        summary: ReasoningSummaryConfig,
-        service_tier: Option<String>,
+        sampling: SamplingOptions,
         responses_metadata: &CodexResponsesMetadata,
         inference_trace: &InferenceTraceContext,
-        force_http: bool,
-    ) -> Result<ResponseStream> {
+    ) -> Result<OpenedModelResponse> {
         let mut runtime = self.client.provider_runtime_receiver();
         let generation = *runtime.borrow_and_update();
         if generation != self.provider_runtime_generation {
@@ -2875,23 +3078,17 @@ impl ModelClientSession {
             self.provider_runtime_generation = generation;
         }
         let establish = async {
-        if force_http {
-            // A later ordinary request must not resume the pre-compaction socket history.
-            self.reset_websocket_session();
-        }
         let wire_api = self.client.current_provider().info().wire_api;
         match wire_api {
             WireApi::Responses => {
-                if !force_http && self.client.responses_websocket_enabled() {
+                if self.client.responses_websocket_enabled() {
                     let request_trace = current_span_w3c_trace_context();
                     match self
                         .stream_responses_websocket(
                             prompt,
                             model_info,
                             session_telemetry,
-                            effort.clone(),
-                            summary,
-                            service_tier.clone(),
+                            sampling.clone(),
                             responses_metadata,
                             /*warmup*/ false,
                             request_trace,
@@ -2899,7 +3096,7 @@ impl ModelClientSession {
                         )
                         .await?
                     {
-                        WebsocketStreamOutcome::Stream(stream) => return Ok(stream),
+                        WebsocketStreamOutcome::Stream(stream) => return Ok(*stream),
                     }
                 }
 
@@ -2915,9 +3112,7 @@ impl ModelClientSession {
                         prompt,
                         model_info,
                         session_telemetry,
-                        effort,
-                        summary,
-                        service_tier,
+                        sampling,
                         responses_metadata,
                         inference_trace,
                     )
@@ -2925,12 +3120,13 @@ impl ModelClientSession {
             }
         }
         };
-        let stream = tokio::select! {
+        let mut opened = tokio::select! {
             biased;
             _ = runtime.changed() => return Err(provider_runtime_refreshed()),
             result = establish => result?,
         };
-        Ok(interrupt_on_provider_refresh(stream, runtime))
+        opened.provider_runtime = runtime;
+        Ok(opened)
     }
 
     /// Release a failed socket; retained conversation items supply retry input.
@@ -2951,34 +3147,6 @@ pub(crate) const PROVIDER_RUNTIME_REFRESHED: &str = "provider runtime refreshed"
 
 fn provider_runtime_refreshed() -> CodexErr {
     CodexErr::Stream(PROVIDER_RUNTIME_REFRESHED.to_string())
-}
-
-fn interrupt_on_provider_refresh(
-    mut stream: ResponseStream,
-    mut runtime: tokio::sync::watch::Receiver<u64>,
-) -> ResponseStream {
-    let (tx_event, rx_event) = mpsc::channel(RESPONSE_STREAM_CHANNEL_CAPACITY);
-    let consumer_dropped = CancellationToken::new();
-    let stopped = consumer_dropped.clone();
-    let interrupt = stream.interrupt.take();
-    let routing_affinity = stream.routing_affinity.take();
-    tokio::spawn(async move {
-        loop {
-            let event = tokio::select! {
-                biased;
-                _ = stopped.cancelled() => break,
-                _ = runtime.changed() => {
-                    let _ = tx_event.send(Err(provider_runtime_refreshed())).await;
-                    break;
-                }
-                event = stream.next() => event,
-            };
-            let Some(event) = event else { break };
-            let terminal = event.is_err() || matches!(&event, Ok(ResponseEvent::Completed { .. }));
-            if tx_event.send(event).await.is_err() || terminal { break; }
-        }
-    });
-    ResponseStream { routing_affinity, rx_event, interrupt, consumer_dropped }
 }
 
 /// Stamp a ResponsesWsRequest with the current time.
@@ -3040,29 +3208,65 @@ fn add_responses_lite_header(headers: &mut ApiHeaderMap, use_responses_lite: boo
 const RESPONSE_STREAM_CHANNEL_CAPACITY: usize = 1600;
 const STREAM_DROPPED_REASON: &str = "response stream dropped before provider terminal event";
 
-fn map_response_stream(
-    mut api_stream: codex_api::ResponseStream,
-    session_telemetry: SessionTelemetry,
-    inference_trace_attempt: InferenceTraceAttempt,
-    client: &ModelClientState,
+/// The transport has opened the provider stream. Its caller now chooses whether
+/// a synchronous post-hook must finish before Core can use the response.
+pub(crate) struct OpenedModelResponse {
+    stream: codex_api::ResponseStream,
+    telemetry: SessionTelemetry,
+    trace: InferenceTraceAttempt,
+    client: Arc<ModelClientState>,
     interceptors: Vec<Box<dyn codex_extension_api::ModelResponseInterceptor>>,
-    last_response_tx: Option<oneshot::Sender<LastResponse>>,
-) -> ResponseStream {
-    let routing_affinity = api_stream.routing_affinity.take();
-    let upstream_request_id = api_stream.upstream_request_id.take();
-    let interrupt = api_stream.interrupt.take();
-    let events = crate::model_request::intercept_stream(Box::pin(api_stream), interceptors);
-    let mut stream = map_response_events(
-        upstream_request_id,
-        events,
-        session_telemetry,
-        inference_trace_attempt,
-        client,
-        last_response_tx,
-    );
-    stream.interrupt = interrupt;
-    stream.routing_affinity = routing_affinity;
-    stream
+    continuation: Option<oneshot::Sender<LastResponse>>,
+    provider_runtime: tokio::sync::watch::Receiver<u64>,
+}
+
+impl OpenedModelResponse {
+    fn into_raw_stream(self) -> Result<ResponseStream> {
+        self.deliver(
+            &mut None, /*sampling_turn*/ None, /*settlement*/ None,
+        )
+        .map(ResponseStream)
+    }
+
+    pub(crate) fn deliver(
+        mut self,
+        attempt: &mut Option<crate::hook_runtime::sampling::SamplingAttempt>,
+        sampling_turn: Option<Arc<TurnContext>>,
+        settlement: Option<(Arc<crate::session::session::Session>, Arc<TurnContext>)>,
+    ) -> Result<SamplingStream> {
+        let delivery = ResponseDelivery::new(attempt, settlement);
+        let routing_affinity = self.stream.routing_affinity.take();
+        let request_id = self.stream.upstream_request_id.take();
+        let interrupt = self.stream.interrupt.take();
+        // A response interceptor can hold even the first token until completion. Measure
+        // ordinary turn TTFT on the decoded provider stream, before any such wait.
+        let provider_stream = if let Some(turn) = sampling_turn {
+            futures::stream::unfold((self.stream, turn), |(mut stream, turn)| async move {
+                let event = stream.next().await?;
+                if let Ok(event) = &event {
+                    crate::turn_timing::record_turn_ttft_metric(&turn, event).await;
+                }
+                Some((event, (stream, turn)))
+            })
+            .boxed()
+        } else {
+            self.stream.boxed()
+        };
+        let events = crate::model_request::intercept_stream(provider_stream, self.interceptors);
+        let mut stream = map_response_events(
+            request_id,
+            events,
+            self.telemetry,
+            self.trace,
+            &self.client,
+            self.continuation,
+            delivery,
+            self.provider_runtime,
+        );
+        stream.interrupt = interrupt;
+        stream.routing_affinity = routing_affinity;
+        Ok(stream)
+    }
 }
 
 fn map_response_events<S>(
@@ -3072,17 +3276,19 @@ fn map_response_events<S>(
     inference_trace_attempt: InferenceTraceAttempt,
     client: &ModelClientState,
     mut last_response_tx: Option<oneshot::Sender<LastResponse>>,
-) -> ResponseStream
+    mut delivery: ResponseDelivery,
+    mut provider_runtime: tokio::sync::watch::Receiver<u64>,
+) -> SamplingStream
 where
     S: futures::Stream<Item = std::result::Result<ResponseEvent, ApiError>>
         + Unpin
         + Send
         + 'static,
 {
-    let (tx_event, rx_event) =
-        mpsc::channel::<Result<ResponseEvent>>(RESPONSE_STREAM_CHANNEL_CAPACITY);
+    let (tx_event, rx_event) = mpsc::channel(RESPONSE_STREAM_CHANNEL_CAPACITY);
     let consumer_dropped = CancellationToken::new();
     let consumer_dropped_for_stream = consumer_dropped.clone();
+    let settlement_started = Arc::clone(&delivery.settlement_started);
     let provider = client.provider.load_full().provider.clone();
     let item_id_generator = Arc::clone(&client.item_id_generator);
 
@@ -3100,6 +3306,7 @@ where
         }
         loop {
             let event = tokio::select! {
+                biased;
                 _ = consumer_dropped.cancelled() => {
                     inference_trace_attempt.record_cancelled(
                         STREAM_DROPPED_REASON,
@@ -3108,12 +3315,29 @@ where
                     );
                     return;
                 }
+                _ = provider_runtime.changed() => {
+                    inference_trace_attempt.record_cancelled(
+                        PROVIDER_RUNTIME_REFRESHED,
+                        upstream_request_id,
+                        &items_added,
+                    );
+                    delivery.send_or_hold(Err(provider_runtime_refreshed()), &tx_event).await;
+                    return;
+                }
                 event = api_stream.next() => event,
             };
             let Some(event) = event else {
                 break;
             };
-            match event {
+            let overflow = delivery.would_overflow(&event);
+            let event = if overflow {
+                Err(ApiError::Stream(
+                    "sampling response exceeded event buffer limit".to_owned(),
+                ))
+            } else {
+                event
+            };
+            let event = match event {
                 Ok(ResponseEvent::OutputItemDone(mut item)) => {
                     provider.normalize_completed_output_item(&mut item);
                     // Assign IDs after interceptors, which may replace provider items.
@@ -3129,18 +3353,7 @@ where
                     if collect_output_items {
                         items_added.push(item.clone());
                     }
-                    if tx_event
-                        .send(Ok(ResponseEvent::OutputItemDone(item)))
-                        .await
-                        .is_err()
-                    {
-                        inference_trace_attempt.record_cancelled(
-                            STREAM_DROPPED_REASON,
-                            upstream_request_id,
-                            &items_added,
-                        );
-                        return;
-                    }
+                    Ok(ResponseEvent::OutputItemDone(item))
                 }
                 Ok(ResponseEvent::Completed {
                     response_id,
@@ -3166,19 +3379,13 @@ where
                         });
                     }
                     items_added = Vec::new();
-                    if tx_event
-                        .send(Ok(ResponseEvent::Completed {
-                            response_id,
-                            token_usage,
-                            usage_metadata,
-                            reasoning_removals,
-                            end_turn,
-                        }))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                    Ok(ResponseEvent::Completed {
+                        response_id,
+                        token_usage,
+                        usage_metadata,
+                        reasoning_removals,
+                        end_turn,
+                    })
                 }
                 Ok(mut event) => {
                     if let ResponseEvent::OutputItemAdded(item) = &mut event {
@@ -3192,14 +3399,7 @@ where
                             i64::try_from(request_start.elapsed().as_millis()).unwrap_or(i64::MAX),
                         );
                     }
-                    if tx_event.send(Ok(event)).await.is_err() {
-                        inference_trace_attempt.record_cancelled(
-                            STREAM_DROPPED_REASON,
-                            upstream_request_id,
-                            &items_added,
-                        );
-                        return;
-                    }
+                    Ok(event)
                 }
                 Err(err) => {
                     let response_debug_context =
@@ -3238,10 +3438,22 @@ where
                         session_telemetry.see_event_completed_failed(&mapped);
                         logged_error = true;
                     }
-                    if tx_event.send(Err(mapped)).await.is_err() {
-                        return;
-                    }
+                    Err(mapped)
                 }
+            };
+            let terminal = matches!(&event, Ok(ResponseEvent::Completed { .. }) | Err(_));
+            if !delivery.send_or_hold(event, &tx_event).await {
+                if !terminal {
+                    inference_trace_attempt.record_cancelled(
+                        STREAM_DROPPED_REASON,
+                        upstream_request_id,
+                        &items_added,
+                    );
+                }
+                return;
+            }
+            if overflow {
+                return;
             }
         }
         inference_trace_attempt.record_failed(
@@ -3249,13 +3461,15 @@ where
             upstream_request_id,
             &items_added,
         );
+        delivery.finish_eof(&tx_event).await;
     });
 
-    ResponseStream {
+    SamplingStream {
         routing_affinity: None,
         rx_event,
         interrupt: None,
         consumer_dropped: consumer_dropped_for_stream,
+        settlement_started,
     }
 }
 

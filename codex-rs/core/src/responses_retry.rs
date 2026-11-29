@@ -22,6 +22,15 @@ pub(crate) enum ResponsesStreamRequest {
     RemoteCompactionV2,
 }
 
+/// 本地结算或预算失败不能靠重发修复；远端请求错误仍按 local3 重试规则处理。
+pub(crate) fn is_terminal_sampling_outcome(error: &CodexErr) -> bool {
+    !error.is_response_failed() && matches!(
+        error.details(),
+        CodexErrorDetails::UsageAccountingFailed(_)
+            | CodexErrorDetails::SessionBudgetExceeded
+    )
+}
+
 pub(crate) struct ResponsesStreamRetryState {
     pub(crate) retries: u64,
     display_retries: u64,
