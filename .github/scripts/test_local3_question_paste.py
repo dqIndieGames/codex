@@ -83,7 +83,7 @@ def verify(binary, root, kinds):
             if kind == 'blocking':
                 console.type('/plan'); time.sleep(.2); console.keys([ENTER]); time.sleep(.2)
             console.type('Ask the two fixture questions. LOCAL3_QUESTION_CHECK')
-            time.sleep(.2); console.keys([ENTER])
+            console.wait_text('LOCAL3_QUESTION_CHECK'); time.sleep(.25); console.keys([ENTER])
             if kind == 'async':
                 # 展开异步回答面板，使用产品默认 Shift+Left。
                 deadline = time.monotonic()+8
