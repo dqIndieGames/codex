@@ -127,7 +127,7 @@ fn normalize_image_detail(
         && let Ok(Some(prepared)) = crate::image_preparation::resize_image(
             image_url,
             detail,
-            crate::image_preparation::ImagePreparationMode::DetailBased,
+            crate::image_preparation::ImagePreparationMode::default(),
         )
     {
         *image_url = prepared.into_data_url();

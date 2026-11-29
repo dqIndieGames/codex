@@ -542,7 +542,7 @@ async fn await_realtime_start<T>(
             result = &mut start => return Some(result),
             sub = rx_sub.recv() => {
                 let Ok(sub) = sub else { return None };
-                if matches!(&sub.op, Op::RealtimeConversationClose | Op::Shutdown) {
+                if matches!(sub.op.as_protocol(), Some(Op::RealtimeConversationClose | Op::Shutdown)) {
                     pending.push_front(sub);
                     return None;
                 }

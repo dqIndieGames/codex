@@ -136,10 +136,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Upgrade", "").lower() != "websocket":
             self.send_error(404)
             return
-        if (self.server.scenario == "handshake" and self.server.handshake_ready
+        if (self.server.scenario in ("handshake", "handshake426") and self.server.handshake_ready
                 and len(self.server.failures) < 3):
-            self.server.record("handshake_eof", {})
+            self.server.record("handshake426" if self.server.scenario == "handshake426" else "handshake_eof", {})
             self.server.failures.append(time.monotonic())
+            if self.server.scenario == "handshake426":
+                self.send_response(426)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                self.wfile.flush()
+                return
             self.connection.shutdown(socket.SHUT_RDWR)
             self.close_connection = True
             return
@@ -150,6 +156,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Upgrade", "websocket")
         self.send_header("Connection", "Upgrade")
         self.send_header("Sec-WebSocket-Accept", accept)
+        if self.server.scenario == "preflight":
+            self.send_header("x-codex-websocket-max-message-bytes", "1")
         self.end_headers()
         self.wfile.flush()
         self.close_connection = True
@@ -160,7 +168,7 @@ class Handler(BaseHTTPRequestHandler):
                 if payload.get("generate") is False:
                     self.frame(1, json.dumps({"type": "response.completed",
                                              "response": {"id": "warmup", "output": []}}).encode())
-                    if self.server.scenario == "handshake":
+                    if self.server.scenario in ("handshake", "handshake426"):
                         self.server.handshake_ready = True
                         self.frame(8, struct.pack("!H", 1000))
                         return
@@ -175,6 +183,9 @@ class Handler(BaseHTTPRequestHandler):
                 if fail and len(self.server.failures) < limit:
                     self.server.failures.append(time.monotonic())
                     code = 1009 if "1009" in scenario and len(self.server.failures) == 1 else 1011
+                    if "1009-late" in scenario:
+                        self.frame(1, json.dumps({"type": "response.created",
+                                                "response": {"id": "metadata-before-1009"}}).encode())
                     self.frame(8, struct.pack("!H", code) + b"fixture-private-reason")
                     return
                 for event in self.server.events(payload, compact):
@@ -281,6 +292,10 @@ def verify(binary, scenario, output_dir=None):
                    if r['transport'] in ('ws', 'http')), 'checklist 2.1/21: server User-Agent uses the bare version'
         if scenario == "healthy":
             assert not http, "a healthy session stays on WS"
+        elif scenario == "preflight":
+            assert http and all(r["transport"] == "http" for r in server.requests)
+            assert not server.failures, "advertised preflight rejection is not a real failure"
+            assert "Reconnecting..." not in result.stdout + result.stderr
         else:
             # Checklist 3.4: the failed WS sequence falls back once and the session keeps HTTP.
             first_http = next((i for i, r in enumerate(server.requests) if r["transport"] == "http"), None)
@@ -289,7 +304,7 @@ def verify(binary, scenario, output_dir=None):
             assert all(r["transport"] == "http" for r in server.requests[first_http:]), \
                 "the session must stay on HTTP after falling back"
         waits = []
-        if scenario != "healthy":
+        if scenario not in ("healthy", "preflight"):
             expected_failures = (1 + WS_RETRY_AFTER_1009 if "1009" in scenario else
                                  WS_FAILURES_BEFORE_HTTP)
             assert len(server.failures) == expected_failures, "failure sequence must match the product contract"
@@ -299,8 +314,9 @@ def verify(binary, scenario, output_dir=None):
                 waits.append(round(wait, 3))
                 assert RETRY_SECONDS - 0.5 <= wait <= RETRY_SECONDS + 10, ("expected ten-second failure-to-retry wait", wait)
             assert "fixture-private-reason" not in result.stdout + result.stderr
-        if scenario == "handshake":
-            attempts = [r for r in server.requests if r["transport"] == "handshake_eof"]
+        if scenario in ("handshake", "handshake426"):
+            expected_transport = "handshake426" if scenario == "handshake426" else "handshake_eof"
+            attempts = [r for r in server.requests if r["transport"] == expected_transport]
             assert len(attempts) == 3, "exactly three inference handshakes must fail"
         if scenario in ("close", "compact"):
             # Checklist 3.5: relay recovery rotates the cache key only after the
