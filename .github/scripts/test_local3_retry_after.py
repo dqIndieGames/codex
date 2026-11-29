@@ -117,6 +117,17 @@ def verify(binary, output, name, mode, advice, location, expected, failures=1, m
                 stdout=stdout, stderr=stderr, timeout=120, creationflags=subprocess.CREATE_NO_WINDOW)
         result.stdout = stdout_path.read_text(encoding='utf8', errors='replace')
         result.stderr = stderr_path.read_text(encoding='utf8', errors='replace')
+        # 清单 3.1：上下文超限交回官方，不为等待建议或图片计数追加请求。
+        # L1：实际失败数等于注入数，且每次请求都止于失败，没有恢复请求。
+        if code == 'context_length_exceeded':
+            assert result.returncode != 0, (name, result.stdout)
+            assert fixture.requests and len(fixture.failures) == failures
+            assert len(fixture.requests) == len(fixture.failures), 'context limit must not add a retry request'
+            report = {'case': name, 'passed': True, 'official_context_limit_returned': True,
+                      'requests': [{k: v for k, v in r.items() if k != 'payload'} for r in fixture.requests]}
+            (output / f'{name}.json').write_text(json.dumps(report, indent=2), encoding='utf8')
+            print(json.dumps(report), flush=True)
+            return
         assert result.returncode == 0 and 'WS_RECOVERY_OK' in result.stdout, (name, result.stderr[-2500:], result.stdout[-1500:])
         waits = []
         assert len(fixture.failures) == failures, (name, fixture.failures)

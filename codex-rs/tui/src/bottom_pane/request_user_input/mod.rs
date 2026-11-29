@@ -1226,12 +1226,6 @@ impl BottomPaneView for RequestUserInputOverlay {
         }
 
         if self.focus_is_notes() && self.composer_submit_keys.is_pressed(key_event) {
-            if key_event.code == KeyCode::Enter && key_event.modifiers.is_empty() {
-                self.composer.flush_paste_burst_if_due();
-                if self.composer.handle_paste_enter(Instant::now()) {
-                    return;
-                }
-            }
             self.ensure_selected_for_notes();
             self.pending_submission_draft = Some(self.capture_composer_draft());
             let (result, _) = self.composer.handle_key_event(key_event);
