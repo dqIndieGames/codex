@@ -46,12 +46,13 @@ fn client(base_url: String) -> RealtimeWebsocketClient {
             headers: HeaderMap::new(),
             retry: RetryConfig {
                 max_attempts: 1,
-                base_delay: Duration::from_millis(1),
+                retry_402: false,
                 retry_429: false,
                 retry_5xx: true,
                 retry_transport: true,
             },
             stream_idle_timeout: Duration::from_secs(5),
+            first_model_event_timeout: Duration::from_secs(5),
         },
         codex_http_client::HttpClientFactory::new(
             codex_http_client::OutboundProxyPolicy::ReqwestDefault,

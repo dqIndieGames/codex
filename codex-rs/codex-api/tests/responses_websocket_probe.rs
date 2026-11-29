@@ -36,12 +36,13 @@ fn probe_client(base_url: String) -> ResponsesWebsocketClient {
             headers: HeaderMap::new(),
             retry: RetryConfig {
                 max_attempts: 1,
-                base_delay: Duration::from_millis(/*millis*/ 1),
+                retry_402: false,
                 retry_429: false,
                 retry_5xx: false,
                 retry_transport: false,
             },
             stream_idle_timeout: Duration::from_secs(/*secs*/ 5),
+            first_model_event_timeout: Duration::from_secs(/*secs*/ 5),
         },
         Arc::new(NoAuth),
     )

@@ -131,12 +131,13 @@ impl CloudTitleClient {
                 headers: Default::default(),
                 retry: codex_api::RetryConfig {
                     max_attempts: 0,
-                    base_delay: Duration::ZERO,
+                    retry_402: false,
                     retry_429: false,
                     retry_5xx: false,
                     retry_transport: false,
                 },
                 stream_idle_timeout: Duration::from_secs(/*secs*/ 30),
+                first_model_event_timeout: Duration::from_secs(/*secs*/ 30),
             };
             if let Some(value) = routing_header {
                 provider.headers.insert(ACCOUNT_ROUTING_HEADER, value.parse()?);
