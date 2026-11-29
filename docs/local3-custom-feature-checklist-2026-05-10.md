@@ -545,7 +545,7 @@ Fast 与服务层按维护版本对应的官方实现执行。本次官方对照
 - Fast 正常选中时允许官方使用 `priority`；Flex、标准模式和其他官方服务层保留各自规则。
 - Provider 刷新及 sampling、重试、压缩、exec、subagent、agent_jobs 等入口不得额外强制 priority；服务层选择、更新和继承遵循官方规则，不让旧强制状态或快照覆盖已生效选择。
 
-**状态｜2026-11-28：**强制 priority 的配置、请求、provider 刷新、子代理继承及 tray 写回链路已移除；正在升级至官方 `0.172.0`，真实候选的同会话 Fast 开关和实际请求验收尚未完成。
+**状态｜2026-11-29：**已随 `rust-v0.172.0-local3` 发布，构建 run `46221974553`。同一真实 TUI 线程完成标准→Fast→标准→Fast，四次 WS 请求的服务层依次为省略、`priority`、省略、`priority`；旧强制键为 `true` 也未覆盖关闭操作。按该官方版本，配置保存 `fast`、请求使用 `priority`，显式标准保存 `default` 且出站省略字段；重开 TUI 后的 HTTP 请求也已核对。活动 HTTP／WS provider 刷新保留原服务层选择，图证已实际打开检查。
 
 ## 五、历史会话与账号认证
 
@@ -929,6 +929,8 @@ app-server stderr 默认不输出：
 **清屏修正版收口｜2026-11-08：**[rust-v0.167.0-local3-clear-header-20261108](https://github.com/dqIndieGames/codex/releases/tag/rust-v0.167.0-local3-clear-header-20261108)，产品提交 `d923ca0b293089c7b3f2c3f61f33775b53c285e5`，构建 run `42505889861`、promotion run `42533798473`。修正 Ctrl+L 清屏后标题误用裸版本；本轮真实候选在默认及 `--no-alt-screen` 两种模式显示 `0.167.0-local3`，截图已实际打开检查，输入区及页脚完整。默认模式启动装饰存在缺字方框，本次不宣称整屏无缺陷。三项固定快测（Code Mode、WS 工具恢复、首次清单与历史恢复）通过，未受影响专项按 SOP 复用既有证据。正式包回下载后的 tag 提交、GitHub digest、ZIP／exe SHA256、版本与帮助全部通过；ZIP SHA256 为 `69c82b43b19711514c54513eec16e0898d235e0c0b9f767047c019af7fb74c0a`，exe SHA256 为 `fff3f9e868bb648114e1796060537dc683cc6a8d012479f7dd548266b4df5a12`。本次另获用户明确追加 120 秒，实际使用 63.445 秒；此前中断的读图账本完整保留且不作为通过证据。旧 Release 保留，未替换用户现用 exe。
 
 **本轮升级收口｜2026-11-19：**[rust-v0.170.0-local3](https://github.com/dqIndieGames/codex/releases/tag/rust-v0.170.0-local3)，产品提交 `33de8b1334697cd488b13e225f9b1555976acb09`，构建 run `44577094685`、promotion run `44590791959`。合入官方 `0.170.0`，保留第一节 21 项功能；修复 realtime 静态 token 优先级及后台元数据清除 TUI 重试提示的问题。最终候选完成基础检查、三项固定快测、首次／第三次重试及完成画面、UTF-8 默认／alpha TUI HTTP／WS 请求比较。此前同任务 run `44478441350` 的 WS 边界、六档图片、自动／手动 local 与 v2 压缩、活动刷新、401、版本、标题及 question 证据，和 run `44559274129` 的 realtime WS／WebRTC call／sideband 证据，按 SOP 对未变的实现、调用链、依赖及构建配置范围复用；不声称最终包重跑完整矩阵。两类 question 的中文多行、两种快捷键、实际提交、确定性迟到／关闭／新线程隔离及真图均已检查，剪贴板原内容已核对恢复。正式 ZIP 仅含 `codex.exe`；回下载后的 tag 提交、GitHub digest、ZIP／exe SHA256、版本及帮助全部通过。ZIP SHA256 为 `ccff0a280a3c83dcb48399d06daee30b4ec91732767edd511eecc336c8d923b0`，exe SHA256 为 `b0fbc7b7b8176664741d3afe0788bfd624da69477e25e39d27f954f202bdcaab`。本任务本地测试累计 `851.053 秒`，全部旧账本、失败、中断及读图耗时保留；必要追加自主规划，无需再确认。默认启动装饰仍有已知字体缺字，原生菜单粘贴边界继续按 5.5；共享 daemon、未涉及的遥测／MCP 分支及其他平台未做完整专项。未替换用户当前运行的 exe。
+
+**本轮升级收口｜2026-11-29：**[rust-v0.172.0-local3](https://github.com/dqIndieGames/codex/releases/tag/rust-v0.172.0-local3)，产品提交 `ef928ecd00874f6632e070879371b5bf1984baaf`，构建 run `46221974553`、promotion run `46229173821`。合入官方 `0.172.0`，保留第一节 21 项要求；第 6 项按 4.4 取消全局强制 priority，同会话 Fast 往返、旧键忽略及持久化后的 HTTP／WS 请求均通过。基础检查、三项固定快测、Retry-After 2／10／30 秒及事件封装、预检与真实 1009 早晚边界、三次 426、local／v2 的 HTTP／WS 压缩、六档图片及缓存重建和 resume／fork、活动 token 刷新、零／有限预算、401 和裸版本注册、默认／alpha TUI 请求一致性、标题切换、realtime／WebRTC、两种 question 快捷键与确定性迟到／关闭隔离均取得本轮真实候选证据，相关图证已打开检查。默认与 `--no-alt-screen` 的 Ctrl+L 清屏标题均保留 `0.172.0-local3`。正式 ZIP 仅含 `codex.exe`；回下载的实际 tag 提交、GitHub asset digest、ZIP／EXE SHA256、版本与帮助全部通过。ZIP SHA256 为 `90b0e8769b43f3f07739c512a8601301bd62ffb9751c892256bbf99080302012`，EXE SHA256 为 `358379439569381472a3934f7b656735e449a9ce349c7f2d544480c44a348f10`。本地账本累计 `506.899 秒`（首轮 300 秒及独立必要追加 300 秒，失败与读图均保留），所有自有测试进程树已清理。原生菜单多行粘贴及独立 Event::Paste 边界按 5.5 保留，默认启动装饰仍有字体缺字；共享 daemon、未涉及的遥测／MCP、长时限及全部组合矩阵和其他平台未完整实测。未替换用户现用 EXE，未修改正式配置、认证或会话。
 
 ### 8.3 历史经验
 
