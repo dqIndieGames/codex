@@ -175,6 +175,9 @@ pub(super) async fn run_main_inner(
         )
     };
     let mut daemon_exclusion = exclusion(&cli_kv_overrides);
+    if auth_account_override_is_set() {
+        daemon_exclusion = Some("named authentication account");
+    }
     // The policy reports only the first exclusion. Check the remaining flags
     // too, because -c can mask other reasons to select an embedded server.
     let overrides_block_initial_discovery = daemon_exclusion.is_some()
@@ -282,16 +285,6 @@ pub(super) async fn run_main_inner(
         .await;
     }
 
-    let mut daemon_exclusion = daemon_startup::exclusion(
-        &cli,
-        &cli_kv_overrides,
-        &launch_loader_overrides,
-        workload_identity_selected,
-        std::env::var_os(codex_exec_server::CODEX_EXEC_SERVER_URL_ENV_VAR).as_deref(),
-    );
-    if auth_account_override_is_set() {
-        daemon_exclusion = Some("named authentication account");
-    }
     // Skip launch overrides that a plain resume command cannot reconstruct.
     // A provider configured with env_key still needs that variable on the next turn.
     if explicit_remote_endpoint.is_some()

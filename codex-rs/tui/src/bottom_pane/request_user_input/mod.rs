@@ -1487,7 +1487,7 @@ impl BottomPaneView for RequestUserInputOverlay {
             return None;
         }
         Some(crate::bottom_pane::ClipboardPasteTarget::Question {
-            request_id: format!("{}:{}", self.request.turn_id, self.request.item_id),
+            request_id: format!("{}:{}", self.request.thread_id, self.request.request_id),
             question_id: self.current_question()?.id.clone(),
             editor: Box::new(self.composer.clipboard_paste_target(shortcut)?),
         })

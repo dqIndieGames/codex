@@ -16,6 +16,7 @@ impl App {
                         tui,
                         PasteSource::Clipboard,
                         Some(shortcut),
+                        /*image_error*/ None,
                     );
                 }
             }
