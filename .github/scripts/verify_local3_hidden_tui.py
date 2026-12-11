@@ -119,13 +119,12 @@ def verify(binary, root):
     root.mkdir(parents=True, exist_ok=True)
     server = VisualFixture(); worker = threading.Thread(target=server.serve_forever, daemon=True); worker.start()
     home = root/'home'; home.mkdir(exist_ok=True)
-    (home/'config.toml').write_text('[notice.model_migrations]\n"gpt-5.5" = "gpt-6-sol"\n', encoding='utf-8')
+    (home/'config.toml').write_text('[notice.model_migrations]\n"gpt-5.5" = "gpt-6-sol"\n'+f'[projects.{json.dumps(str(home))}]\ntrust_level="trusted"\n', encoding='utf-8')
     args = command(binary, server)
     settings = args[args.index('-c'):-1]
     args = [binary, '--dangerously-bypass-hook-trust', '--dangerously-bypass-approvals-and-sandbox',
         '-m', 'gpt-5.5', *settings,
-        '-c', 'tui.notifications=false',
-        '-c', f'projects.{json.dumps(str(home))}.trust_level="trusted"', 'Reply briefly. LOCAL3_VISUAL_RECOVERY']
+        '-c', 'tui.notifications=false', 'Reply briefly. LOCAL3_VISUAL_RECOVERY']
     console = None
     try:
         console = HiddenConsole(args, home)

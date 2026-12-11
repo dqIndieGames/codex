@@ -50,7 +50,7 @@ def normalized(entry, credential):
 def verify(binary, root):
     root.mkdir(parents=True, exist_ok=True)
     home = root / 'home'; home.mkdir(exist_ok=True)
-    (home/'config.toml').write_text('[notice.model_migrations]\n"gpt-5.5" = "gpt-6-sol"\n', encoding='utf-8')
+    (home/'config.toml').write_text('[notice.model_migrations]\n"gpt-5.5" = "gpt-6-sol"\n'+f'[projects.{json.dumps(str(home))}]\ntrust_level="trusted"\n', encoding='utf-8')
     for account, key in (('default', 'sk-default-tui-fixture'), ('alpha', 'sk-alpha-tui-fixture')):
         auth = home / ('auth.json' if account == 'default' else 'accounts/alpha/auth.json')
         auth.parent.mkdir(parents=True, exist_ok=True)
@@ -68,8 +68,7 @@ def verify(binary, root):
                         '--no-alt-screen', '-m', 'gpt-5.5', *settings,
                         '-c', 'tui.notifications=false', '-c', 'cli_auth_credentials_store="file"',
                         '-c', 'model_providers.fixture.requires_openai_auth=true',
-                        '-c', f'model_providers.fixture.supports_websockets={str(transport == "ws").lower()}',
-                        '-c', f'projects.{json.dumps(str(home))}.trust_level="trusted"']
+                        '-c', f'model_providers.fixture.supports_websockets={str(transport == "ws").lower()}']
                 if account != 'default': args += ['--account', account]
                 prompt = 'Reply with a short confirmation. LOCAL3_ACCOUNT_USER_REQUEST'
                 args.append(prompt)

@@ -535,7 +535,7 @@ IFEO、wrapper、runtime selector 或 Windows App 可能重定向实际 exe。�
 
 ### 4.4 Fast 与服务层跟随官方
 
-Fast 与服务层按维护版本对应的官方实现执行。本次官方对照基线为 `rust-v0.172.0`（提交 `3d86e43b075adeba2193ec5c22ac92f55afd82e6`）；后续升级按目标官方版本复核。
+Fast 与服务层按维护版本对应的官方实现执行。本次官方对照基线为 `rust-v0.177.1`（提交 `68bee04c62461278e97c4b88a9b04770aaa8539b`）；后续升级按目标官方版本复核。
 
 取消 local3 的 `force_service_tier_priority` 配置能力，以及请求构造、运行时刷新和子代理继承中的强制 priority 覆盖；旧配置键不再参与服务层决策，后续合并不得恢复该定制。
 
@@ -907,7 +907,7 @@ app-server stderr 默认不输出：
 
 守卫同步执行，沿用现有信任、超时和子进程清理规则。只有退出码为 0，且为本次 `PreToolUse` 返回有效的 `allow`，该守卫才放行。返回 `deny`、信任策略不准执行、启动失败、异常退出、超时、回执缺失或无效时，原工具操作不得执行，也不得改走旧命令。
 
-**状态｜2026-12-05：** 本地源码改动涉及 21 个文件，未提交、未推送。旧版已完成允许和拒绝两项校准，仍经 PowerShell 启动守卫。新候选 exe 尚未实测、发布或启用。
+**状态｜2026-12-11：** 已随 `rust-v0.177.1-local3` 发布，构建 run `48882387570`、产品提交 `e8f93667a9924c6d3eba7b19c55f7df68c2f0c22`，候选 exe SHA256 为 `cd72d5ff969c6361fe0f4fa8ad5f7b78344922fb367c793ef507fa2413201615`。同哈希真实候选完成新入口允许、拒绝、启动失败、异常退出、超时、空回执、坏 JSON、无决定、事件不符和信任拒绝十项，以及旧 `command` 放行／拦截两项；允许场景的 Node 父 PID 等于候选 PID。真实守卫副本仅重定向状态目录并增加只读 PID 记录；拒绝或故障时标记工具未执行。未修改用户现用 hook 配置，未替换正在使用的 exe。
 
 ## 八、Windows 构建与交付
 
@@ -939,6 +939,8 @@ app-server stderr 默认不输出：
 **本轮升级收口｜2026-11-19：**[rust-v0.170.0-local3](https://github.com/dqIndieGames/codex/releases/tag/rust-v0.170.0-local3)，产品提交 `33de8b1334697cd488b13e225f9b1555976acb09`，构建 run `44577094685`、promotion run `44590791959`。合入官方 `0.170.0`，保留第一节 21 项功能；修复 realtime 静态 token 优先级及后台元数据清除 TUI 重试提示的问题。最终候选完成基础检查、三项固定快测、首次／第三次重试及完成画面、UTF-8 默认／alpha TUI HTTP／WS 请求比较。此前同任务 run `44478441350` 的 WS 边界、六档图片、自动／手动 local 与 v2 压缩、活动刷新、401、版本、标题及 question 证据，和 run `44559274129` 的 realtime WS／WebRTC call／sideband 证据，按 SOP 对未变的实现、调用链、依赖及构建配置范围复用；不声称最终包重跑完整矩阵。两类 question 的中文多行、两种快捷键、实际提交、确定性迟到／关闭／新线程隔离及真图均已检查，剪贴板原内容已核对恢复。正式 ZIP 仅含 `codex.exe`；回下载后的 tag 提交、GitHub digest、ZIP／exe SHA256、版本及帮助全部通过。ZIP SHA256 为 `ccff0a280a3c83dcb48399d06daee30b4ec91732767edd511eecc336c8d923b0`，exe SHA256 为 `b0fbc7b7b8176664741d3afe0788bfd624da69477e25e39d27f954f202bdcaab`。本任务本地测试累计 `851.053 秒`，全部旧账本、失败、中断及读图耗时保留；必要追加自主规划，无需再确认。默认启动装饰仍有已知字体缺字，原生菜单粘贴边界继续按 5.5；共享 daemon、未涉及的遥测／MCP 分支及其他平台未做完整专项。未替换用户当前运行的 exe。
 
 **本轮升级收口｜2026-11-29：**[rust-v0.172.0-local3](https://github.com/dqIndieGames/codex/releases/tag/rust-v0.172.0-local3)，产品提交 `ef928ecd00874f6632e070879371b5bf1984baaf`，构建 run `46221974553`、promotion run `46229173821`。合入官方 `0.172.0`，保留第一节 21 项要求；第 6 项按 4.4 取消全局强制 priority，同会话 Fast 往返、旧键忽略及持久化后的 HTTP／WS 请求均通过。基础检查、三项固定快测、Retry-After 2／10／30 秒及事件封装、预检与真实 1009 早晚边界、三次 426、local／v2 的 HTTP／WS 压缩、六档图片及缓存重建和 resume／fork、活动 token 刷新、零／有限预算、401 和裸版本注册、默认／alpha TUI 请求一致性、标题切换、realtime／WebRTC、两种 question 快捷键与确定性迟到／关闭隔离均取得本轮真实候选证据，相关图证已打开检查。默认与 `--no-alt-screen` 的 Ctrl+L 清屏标题均保留 `0.172.0-local3`。正式 ZIP 仅含 `codex.exe`；回下载的实际 tag 提交、GitHub asset digest、ZIP／EXE SHA256、版本与帮助全部通过。ZIP SHA256 为 `90b0e8769b43f3f07739c512a8601301bd62ffb9751c892256bbf99080302012`，EXE SHA256 为 `358379439569381472a3934f7b656735e449a9ce349c7f2d544480c44a348f10`。本地账本累计 `506.899 秒`（首轮 300 秒及独立必要追加 300 秒，失败与读图均保留），所有自有测试进程树已清理。原生菜单多行粘贴及独立 Event::Paste 边界按 5.5 保留，默认启动装饰仍有字体缺字；共享 daemon、未涉及的遥测／MCP、长时限及全部组合矩阵和其他平台未完整实测。未替换用户现用 EXE，未修改正式配置、认证或会话。
+
+**本轮升级收口｜2026-12-11：**[rust-v0.177.1-local3](https://github.com/dqIndieGames/codex/releases/tag/rust-v0.177.1-local3)，产品提交 `e8f93667a9924c6d3eba7b19c55f7df68c2f0c22`，构建 run `48882387570`、promotion run `48898568262`。合入官方 `0.177.1`，保留第一节 21 项及现行边界，适配上游 StepContext、ThreadContextIds、提交队列与 transport 拆分；Fast 继续跟随官方。基础检查、三项固定快测、删除守卫十二个分支、WS1009／426／预检、受影响 HTTP／SSE／WS 等待与短超时、活动 token 刷新、零／有限预算、401 文件重读、裸版本注册、local WS／v2 HTTP 压缩、六档图片与缓存重建和 resume／fork、realtime／WebRTC、node_repl 环境与退出清理、批量写盘崩溃恢复均有本轮真实候选证据。同会话 Fast 往返、标题切换及 resume／fork、两种清屏、默认／alpha 内嵌 TUI HTTP／WS 请求比较、两类 question 快捷键及确定性迟到／关闭隔离已实测并打开相关真图；代表图片的文字数字、1280／768 缩放和透明样本已读图，细线及纹理损失已注明。正式 ZIP 仅含 codex.exe；回下载的实际 tag 提交、GitHub asset digest、ZIP／exe SHA256、版本与帮助通过。ZIP SHA256 为 `3ee07710ccdc0318d9101aa4c9207b8f5ac99e26f72c1d1b82582533db947dfd`，exe SHA256 为 `cd72d5ff969c6361fe0f4fa8ad5f7b78344922fb367c793ef507fa2413201615`。保留全部失败与旧账本：首轮已知 `210.571 秒`，另有跨上下文切换的不确定区间 `0–112.232 秒`，未当作通过证据且不继续使用其余额；第一次追加最终 `201.944 秒`，恢复追加 `177.651 秒`，已结算累计 `590.166 秒`，另保留上述不确定区间。恢复账本的报告读图段触发固定余量检查，原回执保留且未超过 200 秒总额；其余额未再使用，窄屏与自有资源收尾已由第一次追加余额完成。默认启动装饰仍有既有字体缺字，原生菜单粘贴及独立 Event::Paste 边界按 5.5 保留；共享 daemon、未涉及遥测／MCP 分支、长时限、完整组合和其他平台未完整实测。保留并排除其他实例的 PCM 笔记改动；未修改真实配置、认证和会话，未替换用户现用 exe。
 
 ### 8.3 历史经验
 

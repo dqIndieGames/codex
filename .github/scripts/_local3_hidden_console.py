@@ -155,6 +155,10 @@ class HiddenConsole:
 
     def type(self, text):
         self.keys([(0, char, 0) for char in text])
+        # 等待真实输入绘制后再交给调用者发送 Enter，避免启动阶段积压的按键
+        # 在产品侧被同批消费成一次粘贴。保留产品的粘贴防误提交规则。
+        self.wait_text(text.splitlines()[-1])
+        time.sleep(.2)
 
     def clipboard(self, text):
         clipboard.OpenClipboard(self.hwnd)

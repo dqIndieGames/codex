@@ -68,14 +68,13 @@ def verify(binary, root, kinds):
     for kind in kinds:
         output = root/kind; output.mkdir(exist_ok=True)
         home = output/'home'; home.mkdir(exist_ok=True)
-        (home/'config.toml').write_text('model = "gpt-6-sol"\n', encoding='utf-8')
+        (home/'config.toml').write_text('model = "gpt-6-sol"\n'+f'[projects.{json.dumps(str(home))}]\ntrust_level="trusted"\n', encoding='utf-8')
         server = QuestionFixture(kind)
         worker = threading.Thread(target=server.serve_forever, daemon=True); worker.start()
         base = command(binary, server); settings = base[base.index('-c'):-1]
         args = [binary, '--dangerously-bypass-hook-trust', '--dangerously-bypass-approvals-and-sandbox',
                 '--no-alt-screen', '-m', 'gpt-6-sol', *settings,
-                '-c', 'tui.notifications=false', '-c', 'model_providers.fixture.supports_websockets=false',
-                '-c', f'projects.{json.dumps(str(home))}.trust_level="trusted"']
+                '-c', 'tui.notifications=false', '-c', 'model_providers.fixture.supports_websockets=false']
         console = None
         try:
             console = HiddenConsole(args, home)
