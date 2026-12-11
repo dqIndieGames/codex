@@ -168,7 +168,6 @@ use codex_model_provider_info::OPENAI_PROVIDER_NAME;
 use codex_model_provider_info::WireApi;
 use codex_model_provider_info::is_chatgpt_codex_base_url;
 use codex_protocol::error::CodexErr;
-use codex_protocol::error::CodexErrKind;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result;
 use codex_response_debug_context::extract_response_debug_context;
@@ -3117,7 +3116,6 @@ Err(err) if err.requires_http_fallback() => {
     self.try_switch_fallback_transport();
 Ok(())
             }
-Ok(WebsocketStreamOutcome::FallbackToHttp) => Ok(()),
             Err(err) => Err(err),
         }
     }
@@ -3197,7 +3195,6 @@ Ok(WebsocketStreamOutcome::FallbackToHttp) => Ok(()),
                         .await?
                     {
                         WebsocketStreamOutcome::Stream(stream) => return Ok(*stream),
-WebsocketStreamOutcome::FallbackToHttp => {}
                     }
                 }
 

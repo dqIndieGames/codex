@@ -1038,14 +1038,6 @@ pub(crate) fn into_raw_items(self) -> Vec<ResponseItem> {
 .collect()
     }
 
-    /// Apply the durable failed-turn record without rewriting retained user history.
-pub(crate) fn record_rejected_file_audio(&mut self, event: &TurnCompleteEvent) {
-    let Some(error) = &event.error else {
-    return;
-        };
-self.extend_rejected_audio_file_ids(error.rejected_audio_file_ids.iter().cloned());
-    }
-
     pub(crate) fn extend_rejected_audio_file_ids(&mut self, ids: impl IntoIterator<Item = String>) {
         let mut ids = ids.into_iter().peekable();
         if ids.peek().is_none() {

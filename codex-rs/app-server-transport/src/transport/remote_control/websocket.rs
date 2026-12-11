@@ -38,7 +38,6 @@ use axum::http::HeaderValue;
 use base64::Engine;
 use codex_app_server_protocol::RemoteControlConnectionStatus;
 use codex_app_server_protocol::RemoteControlStatusChangedNotification;
-use codex_core::util::fixed_retry_delay;
 use codex_http_client::CodexHeaderMap;
 use codex_state::StateRuntime;
 use codex_utils_rustls_provider::ensure_rustls_crypto_provider;
@@ -46,7 +45,6 @@ use futures::SinkExt;
 use futures::StreamExt;
 use futures::stream::SplitSink;
 use futures::stream::SplitStream;
-use rand::Rng;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -1431,7 +1429,7 @@ clients: &mut ClientTracker,
 ) -> std::time::Duration {
 clients.retried_with_controller = clients.has_controller();
     *reconnect_attempt = reconnect_attempt.saturating_add(1);
-    fixed_retry_delay()
+    std::time::Duration::from_secs(10)
 }
 
 pub(super) async fn connect_remote_control_websocket(

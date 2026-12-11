@@ -1731,10 +1731,9 @@ impl Session {
         let session_configuration = self.default_turn_configuration().await;
         let turn_environments = self.services.turn_environments.snapshot().await;
         let cwd = turn_environments
-            .primary()
-            .and_then(|turn_environment| turn_environment.cwd().to_abs_path().ok())
+            .local_environment_cwd()
             .unwrap_or_else(|| session_configuration.cwd().clone());
-        let mut config = self.build_effective_session_config(&session_configuration);
+        let mut config = Self::build_effective_session_config(&session_configuration);
         config.cwd = cwd;
         config
     }

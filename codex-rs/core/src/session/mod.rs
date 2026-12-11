@@ -2717,7 +2717,7 @@ impl Session {
         let (previous_config, new_config, model_provider) = {
             let mut state = self.state.lock().await;
             let previous_config = notify_config_contributors
-                .then(|| self.build_effective_session_config(&state.session_configuration));
+                .then(|| Self::build_effective_session_config(&state.session_configuration));
             let mut config = (*state.session_configuration.original_config_do_not_use).clone();
             config.model_provider_id = provider_id.clone();
             config.model_provider = provider.clone();
@@ -2737,7 +2737,7 @@ impl Session {
             state.session_configuration.provider = model_provider.clone();
             state.session_configuration.original_config_do_not_use = Arc::new(config);
             let new_config = notify_config_contributors
-                .then(|| self.build_effective_session_config(&state.session_configuration));
+                .then(|| Self::build_effective_session_config(&state.session_configuration));
             (previous_config, new_config, model_provider)
         };
 

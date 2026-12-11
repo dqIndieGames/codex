@@ -4090,35 +4090,30 @@ let mailbox_preempted = *draining_for_mailbox
                         seeded_parsed = plan_mode.then_some(seeded);
                         seeded_item_id = Some(item_id);
                     }
-turn_context.turn_timing_state.remember_sampled_assistant_item(&turn_item);
-if stream_item_to_client {
-if let Some(state) = plan_mode_state.as_mut()
-&& matches!(turn_item, TurnItem::AgentMessage(_))
-{
-let item_id = turn_item.id();
-state
-.pending_agent_message_items
-.insert(item_id, turn_item.clone());
-} else {
-sess.emit_turn_item_started(&turn_context, &turn_item).await;
-}
-if let (Some(state), Some(item_id), Some(parsed)) = (
-plan_mode_state.as_mut(),
-seeded_item_id.as_deref(),
-seeded_parsed,
-) {
-let message_phase = first_turn_checklist_state.phase_for_item(item_id);
-emit_streamed_assistant_text_delta(
-&sess,
-&turn_context,
-Some(state),
-&mut first_turn_checklist_state,
-item_id,
-message_phase,
-parsed,
-)
-.await;
-}
+                    turn_context.turn_timing_state.remember_sampled_assistant_item(&turn_item);
+                    if let Some(state) = plan_mode_state.as_mut()
+                        && matches!(turn_item, TurnItem::AgentMessage(_))
+                    {
+                        let item_id = turn_item.id();
+                        state.pending_agent_message_items.insert(item_id, turn_item.clone());
+                    } else {
+                        sess.emit_turn_item_started(&turn_context, &turn_item).await;
+                    }
+                    if let (Some(state), Some(item_id), Some(parsed)) = (
+                        plan_mode_state.as_mut(),
+                        seeded_item_id.as_deref(),
+                        seeded_parsed,
+                    ) {
+                        let message_phase = first_turn_checklist_state.phase_for_item(item_id);
+                        emit_streamed_assistant_text_delta(
+                            &sess,
+                            &turn_context,
+                            Some(state),
+                            &mut first_turn_checklist_state,
+                            item_id,
+                            message_phase,
+                            parsed,
+                        ).await;
                     }
                     active_item = Some(ActiveItem::Streaming(turn_item));
                 }
