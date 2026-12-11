@@ -901,6 +901,14 @@ app-server stderr 默认不输出：
 - 全局扫描或 kill `node_repl.exe`。
 - 因 UI 订阅断开而结束仍加载的线程。
 
+### 7.5 Windows 删除保护直接启动 Node
+
+本机 Windows 用户级 `PreToolUse`（工具执行前）命令钩子可显式配置 `windowsGuardArgv`。首项是 `node.exe` 的绝对路径；其余依次为守卫脚本 `delete-guard.cjs` 的绝对路径、`-Flavor`、`codex`、`--decision-receipt`，每项单独传入。启用后由 `codex.exe` 直接启动 `node.exe`，中间不经 PowerShell。旧版或未配置新字段时，继续使用原 `command`；其他平台、配置来源和事件保持原行为。
+
+守卫同步执行，沿用现有信任、超时和子进程清理规则。只有退出码为 0，且为本次 `PreToolUse` 返回有效的 `allow`，该守卫才放行。返回 `deny`、信任策略不准执行、启动失败、异常退出、超时、回执缺失或无效时，原工具操作不得执行，也不得改走旧命令。
+
+**状态｜2026-12-05：** 本地源码改动涉及 21 个文件，未提交、未推送。旧版已完成允许和拒绝两项校准，仍经 PowerShell 启动守卫。新候选 exe 尚未实测、发布或启用。
+
 ## 八、Windows 构建与交付
 
 ### 8.1 固定流程
@@ -993,6 +1001,7 @@ app-server stderr 默认不输出：
 | node_repl | 调用当前 local3 exe；其他 MCP 环境不被改写 |
 | 批量优化 | 开启 / 关闭时，回答、用量、文件改动、计划和命令完成状态及时一致，崩溃恢复可靠 |
 | 退出清理 | 已有引用释放；无新增空闲超时、全局 kill 或误伤仍加载线程 |
+| Windows 删除保护 | 按 7.5 核对守卫 Node 的直接父进程、允许时原工具确实执行、拒绝或故障时原工具未执行。发布证据绑定候选 exe 的 SHA256。 |
 | Windows 交付 | 本轮 build → artifact 真 exe 验证 → GitHub promotion → Release 重新下载核验；版本、重试序号及相关行为通过 |
 
 ## 十、配置与 WS 版本核对快照

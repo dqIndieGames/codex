@@ -1,11 +1,5 @@
 //! Immutable MCP catalog and execution handles.
 
-#[path = "model_search.rs"]
-mod model_search;
-pub use model_search::SEARCH_CONNECTOR;
-pub use model_search::SearchDiscovery;
-pub use model_search::is_model_search_tool;
-
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -350,11 +344,7 @@ impl PreparedMcpCall {
         self.config
             .mcp_server_catalog
             .server(self.server_key())
-            .is_some_and(|registration| {
-                registration
-                    .source()
-                    .is_host_owned_apps(self.server_name(), registration.config())
-            })
+            .is_some_and(crate::catalog::ResolvedMcpServer::is_host_owned_apps)
     }
 
     /// Whether this completed Apps call can supply its result body to the session.
@@ -369,6 +359,7 @@ impl PreparedMcpCall {
             env_http_headers,
             bearer_token_env_var: None,
             http_headers_helper: None,
+            http_headers_helper_env_vars: None,
         } = &config.transport
         else {
             return false;
@@ -527,12 +518,9 @@ impl PreparedMcpCall {
                         .call_tool(
                             tool_name.clone(),
                             arguments,
-                            |capabilities| {
-                                let meta = policy_meta(capabilities)?;
-                                admit()?;
-                                Ok(meta)
-                            },
+                            policy_meta,
                             remaining_timeout,
+                            admit,
                         )
                         .await
                         .with_context(|| {

@@ -27,6 +27,7 @@ enum NextRollout {
 }
 
 pub(in crate::local) struct LineageWalk<'a> {
+    standalone: bool,
     store: &'a LocalThreadStore,
     requested_thread_id: ThreadId,
     mode: LineageResolutionMode,
@@ -48,6 +49,7 @@ impl<'a> LineageWalk<'a> {
         excluded: Option<&'a HashMap<ThreadId, FailedAncestor>>,
     ) -> Self {
         Self {
+            standalone: false,
             store,
             requested_thread_id,
             mode,
@@ -71,6 +73,11 @@ impl<'a> LineageWalk<'a> {
             /*initial_path*/ None,
             /*excluded*/ None,
         )
+    }
+
+    pub(in crate::local) async fn is_standalone(&mut self) -> ThreadStoreResult<bool> {
+        self.at_depth(/*depth*/ 0).await?;
+        Ok(self.standalone)
     }
 
     /// Opens all remaining ancestors, oldest first in the resulting lineage.
@@ -148,11 +155,20 @@ impl<'a> LineageWalk<'a> {
                     .mode
                     .read_rollout(store, path, requested_thread_id, Some(requested_thread_id))
                     .await?;
+                self.standalone = bounds.standalone
+                    && rollout_id == requested_thread_id
+                    && path.extension().is_some_and(|ext| ext == "jsonl");
                 match self.mode {
                     LineageResolutionMode::HistoryPage => {
                         bounds
                             .read_history_page_bounds(&path, requested_thread_id)
-                            .await?
+                            .await?;
+                        if store.config.sqlite.prefers_rollback_journal().await {
+                            super::super::thread_history_materialization::materialize_to_sqlite(
+                                store, rollout_id, &path,
+                            )
+                            .await?;
+                        }
                     }
                     LineageResolutionMode::PlainForReference if bounds.parent.is_none() => {
                         // A newly shared standalone source must remain readable by older binaries.

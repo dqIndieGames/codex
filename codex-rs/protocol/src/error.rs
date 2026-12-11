@@ -89,6 +89,19 @@ pub enum SandboxErr {
     LandlockRestrict,
 }
 
+/// Which audio input, if any, the provider's validation error identifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioInputErrorKind {
+    /// An invalid individual recording, including its encoded size.
+    Recording,
+    /// An individual recording exceeds the duration limit.
+    RecordingTooLong,
+    /// Only the combined decoded size is known to exceed the limit.
+    CombinedTooLarge,
+    /// The provider reported a size limit without identifying its scope.
+    UnknownSizeLimit,
+}
+
 /// Which customer-configured spend limit prevented inference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpendLimitScope {
@@ -97,10 +110,21 @@ pub enum SpendLimitScope {
     Organization,
 }
 
+/// A producer-supplied reason retained for diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexErrorSubreason {
+    ModelNotInAccessibleCatalog,
+    UnsupportedValue,
+    RouteRateLimitExceeded,
+    RequestAuthorizationDenied,
+}
+
 pub struct CodexErr {
     details: CodexErrorDetails,
     response_failed: bool,
     image_recovery: Option<ImageRecoveryHint>,
+    subreason: Option<CodexErrorSubreason>,
     retry_after: Option<RetryAfter>,
     agent_context: Option<AgentErrorContext>,
 }
@@ -197,8 +221,7 @@ pub enum CodexErrorDetails {
     #[error("{message}")]
     InvalidAudioInput {
         message: String,
-        /// True when the provider rejected an individual clip, independent of request size.
-        per_recording: bool,
+        kind: AudioInputErrorKind,
     },
     #[error("{message}")]
     ModelNotFound {
@@ -342,6 +365,7 @@ impl From<CodexErrorDetails> for CodexErr {
             details,
             response_failed: false,
             image_recovery: None,
+            subreason: None,
             retry_after: None,
             agent_context: None,
         }
@@ -409,6 +433,7 @@ macro_rules! codex_err_unit_constructors {
                 details: CodexErrorDetails::$variant,
                 response_failed: false,
                 image_recovery: None,
+                subreason: None,
                 retry_after: None,
                 agent_context: None,
             };
@@ -517,6 +542,16 @@ impl CodexErr {
         )
     }
 
+    pub fn subreason(&self) -> Option<CodexErrorSubreason> {
+        self.subreason
+    }
+
+    pub fn with_subreason(mut self, subreason: Option<CodexErrorSubreason>) -> Self {
+        self.subreason = subreason;
+        self
+    }
+
+    /// Whether retrying this request requires switching from WebSocket to HTTP.
     pub fn requires_http_fallback(&self) -> bool {
         matches!(self.details(), CodexErrorDetails::WebsocketMessageTooLarge)
     }
@@ -687,7 +722,6 @@ impl CodexErr {
         ErrorEvent {
             message,
             codex_error_info: Some(self.to_codex_protocol_error()),
-            rejected_audio_file_ids: Vec::new(),
             misalignment: match &self.details {
                 CodexErrorDetails::MisalignmentPolicyViolation { misalignment, .. } => {
                     misalignment.clone()
@@ -984,6 +1018,9 @@ impl std::fmt::Display for UsageLimitReachedError {
                 | KnownPlan::SelfServeBusinessUsageBased
                 | KnownPlan::Business
                 | KnownPlan::Ent26
+                | KnownPlan::HcConsumption
+                | KnownPlan::Law
+                | KnownPlan::FinServ
                 | KnownPlan::EnterpriseCbpAutomation
                 | KnownPlan::EnterpriseCbpUsageBased
                 | KnownPlan::Sci

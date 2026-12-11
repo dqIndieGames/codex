@@ -115,11 +115,14 @@ impl<T: HttpTransport> EndpointSession<T> {
                 let transport = &self.transport;
                 async move {
                     let req = auth.apply_auth(req).await.map_err(TransportError::from)?;
+if let Some(telemetry) = &self.request_telemetry {
+    telemetry.on_dispatch();
+}
                     let result = transport.execute(req).await;
-                    if matches!(&result, Err(TransportError::Http { status, .. }) if *status == http::StatusCode::UNAUTHORIZED) {
-                        auth.on_unauthorized().await;
+if matches!(&result, Err(TransportError::Http { status, .. }) if *status == http::StatusCode::UNAUTHORIZED) {
+    auth.on_unauthorized().await;
                     }
-                    result
+result
                 }
             },
         )
@@ -161,11 +164,14 @@ impl<T: HttpTransport> EndpointSession<T> {
                 let transport = &self.transport;
                 async move {
                     let req = auth.apply_auth(req).await.map_err(TransportError::from)?;
+if let Some(telemetry) = &self.request_telemetry {
+    telemetry.on_dispatch();
+}
                     let result = transport.stream(req).await;
-                    if matches!(&result, Err(TransportError::Http { status, .. }) if *status == http::StatusCode::UNAUTHORIZED) {
-                        auth.on_unauthorized().await;
+if matches!(&result, Err(TransportError::Http { status, .. }) if *status == http::StatusCode::UNAUTHORIZED) {
+    auth.on_unauthorized().await;
                     }
-                    result
+result
                 }
             },
         )

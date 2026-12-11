@@ -586,7 +586,7 @@ pub struct ResponseStream {
     /// Routing pin from the connection that produced these responses. Never model metadata.
     pub routing_affinity: Option<codex_http_client::ChatGptRoutingAffinity>,
     pub rx_event: mpsc::Receiver<Result<ResponseEvent, ApiError>>,
-    /// Server-assigned `x-request-id` response header, when present.
+    /// Server-assigned request ID from the response headers.
     pub upstream_request_id: Option<String>,
     /// Cancels the background producer so a caller can actively drop an in-flight
     /// HTTP or WebSocket response instead of only dropping its event receiver.

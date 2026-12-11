@@ -6,8 +6,11 @@ use crate::client::ModelClientSession;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::util::fixed_retry_delay;
+use codex_analytics::CompactionPhase;
+use crate::session::step_context::StepContext;
 use codex_client::RetryOperation;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrKind;
 use codex_protocol::error::CodexErrorDetails;
 use tracing::debug;
 
@@ -18,8 +21,8 @@ const WEBSOCKET_HTTP_FALLBACK_THRESHOLD: u64 = 3;
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ResponsesStreamRequest {
     Sampling,
-    LocalCompaction,
-    RemoteCompactionV2,
+LocalCompaction(CompactionPhase),
+RemoteCompactionV2(CompactionPhase),
 }
 
 /// 本地结算或预算失败不能靠重发修复；远端请求错误仍按 local3 重试规则处理。
@@ -122,31 +125,32 @@ pub(crate) struct ExhaustedResponseRetry {
 #[tracing::instrument(level = "trace", skip_all, fields(request = ?request))]
 pub(crate) async fn handle_response_stream_error(
     retry_state: &mut ResponsesStreamRetryState,
-    max_retries: u64,
     err: CodexErr,
     client_session: &mut ModelClientSession,
     sess: &Session,
-    turn_context: &TurnContext,
+    step_context: &StepContext,
     request: ResponsesStreamRequest,
 ) -> Result<(), CodexErr> {
-    let operation = match request {
-        ResponsesStreamRequest::Sampling => RetryOperation::Sampling,
-        ResponsesStreamRequest::LocalCompaction => RetryOperation::LocalCompaction,
-        ResponsesStreamRequest::RemoteCompactionV2 => RetryOperation::RemoteCompactionV2,
+    let turn_context = &step_context.turn;
+    let max_retries = turn_context.provider.info().stream_retry_budget().unwrap_or(u64::MAX);
+let operation = match request {
+    ResponsesStreamRequest::Sampling => RetryOperation::Sampling,
+ResponsesStreamRequest::LocalCompaction(_) => RetryOperation::LocalCompaction,
+ResponsesStreamRequest::RemoteCompactionV2(_) => RetryOperation::RemoteCompactionV2,
     };
     let mut runtime = sess.services.model_client.provider_runtime_receiver();
     if is_terminal_sampling_outcome(&err) {
         return Err(err);
+}
+if matches!(err.details(), CodexErrorDetails::Stream(message)
+    if message == crate::client::PROVIDER_RUNTIME_REFRESHED) {
+client_session.reset_retry_websocket_connection();
+return Ok(());
     }
-    if matches!(err.details(), CodexErrorDetails::Stream(message)
-        if message == crate::client::PROVIDER_RUNTIME_REFRESHED) {
-        client_session.reset_retry_websocket_connection();
-        return Ok(());
-    }
-    // The peer's advertised limit rejected no upload: choose HTTP without
-    // spending a retry, waiting, reporting failure, or changing image counters.
-    if err.requires_http_fallback() {
-        client_session.try_switch_fallback_transport();
+// The peer's advertised limit rejected no upload: choose HTTP without
+// spending a retry, waiting, reporting failure, or changing image counters.
+if err.requires_http_fallback() {
+    client_session.try_switch_fallback_transport();
         return Ok(());
     }
     let retry_at = err.retry_after().map(|advice| advice.deadline())
@@ -167,26 +171,26 @@ pub(crate) async fn handle_response_stream_error(
     client_session.reset_retry_websocket_connection();
 
     if retry_state.retries < max_retries {
-        retry_state.retries = retry_state.retries.saturating_add(1);
-        let retry_count = retry_state.retries;
-        retry_state.display_retries = retry_state.display_retries.saturating_add(1);
-        maybe_activate_route_recovery(client_session, retry_state.display_retries);
-        let mut switched_to_http = false;
-        if attempt_used_websocket {
-            retry_state.websocket_failures = retry_state.websocket_failures.saturating_add(1);
-            let message_too_big = is_websocket_message_too_big(&err);
-            // Resending an oversized message over WS cannot succeed; repeated failures fall back
-            // too. Either way the session stays on HTTP until a new session starts.
-            if (message_too_big
-                || retry_state.websocket_failures >= WEBSOCKET_HTTP_FALLBACK_THRESHOLD)
-                && client_session.try_switch_fallback_transport()
+retry_state.retries = retry_state.retries.saturating_add(1);
+let retry_count = retry_state.retries;
+retry_state.display_retries = retry_state.display_retries.saturating_add(1);
+maybe_activate_route_recovery(client_session, retry_state.display_retries);
+let mut switched_to_http = false;
+if attempt_used_websocket {
+    retry_state.websocket_failures = retry_state.websocket_failures.saturating_add(1);
+let message_too_big = is_websocket_message_too_big(&err);
+// Resending an oversized message over WS cannot succeed; repeated failures fall back
+// too. Either way the session stays on HTTP until a new session starts.
+if (message_too_big
+    || retry_state.websocket_failures >= WEBSOCKET_HTTP_FALLBACK_THRESHOLD)
+&& client_session.try_switch_fallback_transport()
             {
-                switched_to_http = true;
-                debug!(
-                    turn_id = %turn_context.sub_id,
-                    message_too_big,
-                    websocket_failures = retry_state.websocket_failures,
-                    "Responses WebSocket failed; using HTTP for the rest of this session",
+    switched_to_http = true;
+debug!(
+    turn_id = %turn_context.sub_id,
+message_too_big,
+websocket_failures = retry_state.websocket_failures,
+"Responses WebSocket failed; using HTTP for the rest of this session",
                 );
             }
         }
@@ -227,7 +231,7 @@ pub(crate) async fn handle_response_stream_error(
 
 fn maybe_activate_route_recovery(client_session: &mut ModelClientSession, retry_count: u64) {
     if retry_count > 0 && retry_count % ROUTE_RECOVERY_RETRY_THRESHOLD == 0 {
-        client_session.activate_retry_route_recovery();
+    client_session.activate_retry_route_recovery();
     }
 }
 
@@ -243,26 +247,26 @@ fn log_retry(
     max_retries: u64,
     delay: Duration,
 ) {
-    match request {
-        ResponsesStreamRequest::Sampling => {
-            debug!(
-                turn_id = %turn_context.sub_id,
-                retries,
-                max_retries,
-                sampling_error = %err,
-                delay_ms = delay.as_millis() as u64,
-                "stream disconnected - retrying sampling request",
+match request {
+    ResponsesStreamRequest::Sampling => {
+    debug!(
+    turn_id = %turn_context.sub_id,
+retries,
+max_retries,
+sampling_error = %err,
+delay_ms = delay.as_millis() as u64,
+"stream disconnected - retrying sampling request",
             );
         }
-        ResponsesStreamRequest::LocalCompaction | ResponsesStreamRequest::RemoteCompactionV2 => {
-            debug!(
-                turn_id = %turn_context.sub_id,
-                retries,
-                max_retries,
-                compact_error = %err,
-                delay_ms = delay.as_millis() as u64,
-                request = ?request,
-                "compaction stream failed; retrying request after delay"
+ResponsesStreamRequest::LocalCompaction(_) | ResponsesStreamRequest::RemoteCompactionV2(_) => {
+    debug!(
+    turn_id = %turn_context.sub_id,
+retries,
+max_retries,
+compact_error = %err,
+delay_ms = delay.as_millis() as u64,
+request = ?request,
+"compaction stream failed; retrying request after delay"
             );
         }
     }

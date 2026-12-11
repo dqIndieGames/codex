@@ -9,20 +9,25 @@ use url::Url;
 
 pub fn is_chatgpt_codex_route(base_url: &str) -> bool {
     let Ok(url) = Url::parse(base_url.trim()) else {
-        return false;
+    return false;
     };
-    if url.scheme() != "https" && url.scheme() != "wss" {
-        return false;
+if url.scheme() != "https" && url.scheme() != "wss" {
+    return false;
     }
-    let Some(host) = url.host_str() else {
-        return false;
+let Some(host) = url.host_str() else {
+    return false;
     };
-    if !host.eq_ignore_ascii_case("chatgpt.com")
-        && !host.to_ascii_lowercase().ends_with(".chatgpt.com")
+if !host.eq_ignore_ascii_case("chatgpt.com")
+    && !host.to_ascii_lowercase().ends_with(".chatgpt.com")
     {
-        return false;
+    return false;
     }
-    url.path() == "/backend-api/codex" || url.path().starts_with("/backend-api/codex/")
+url.path() == "/backend-api/codex" || url.path().starts_with("/backend-api/codex/")
+}
+
+/// Whether the provider name alone identifies Azure, regardless of the endpoint URL.
+pub fn is_azure_provider_name(name: &str) -> bool {
+name.eq_ignore_ascii_case("azure")
 }
 
 /// High-level retry configuration for a provider.

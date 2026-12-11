@@ -33,6 +33,7 @@ use crate::events::user_prompt_submit::UserPromptSubmitRequest;
 use crate::mcp::HookMcpExecutor;
 use crate::output_spill::AdditionalContextLimit;
 use codex_config::ConfigLayerStack;
+use codex_config::HookFailurePolicy;
 use codex_config::HookHandlerConfig;
 use codex_plugin::ExecutorPluginHookSource;
 use codex_plugin::PluginHookSource;
@@ -70,6 +71,7 @@ pub(crate) struct ConfiguredHandler {
     pub matcher: Option<HookMatcher>,
     pub timeout_sec: u64,
     pub status_message: Option<String>,
+    pub on_failure: HookFailurePolicy,
     pub additional_context_limit: AdditionalContextLimit,
     pub source_path: HandlerSourcePath,
     pub source: HookSource,
@@ -83,6 +85,7 @@ pub(crate) enum HandlerSourcePath {
     Environment {
         environment_id: String,
         cwd: PathUri,
+        tool_cwd: Option<PathUri>,
         source_path: PathUri,
     },
     /// Executor-scoped handlers are currently excluded from user-visible hook reporting
@@ -105,9 +108,13 @@ impl HandlerSourcePath {
     /// Use the environment's working directory and withhold controller-owned transcript paths.
     fn event_input<'a>(&self, input: &'a Value) -> Cow<'a, Value> {
         match self {
-            Self::Environment { cwd, .. } => {
+            Self::Environment { cwd, tool_cwd, .. } => {
                 let mut input = input.clone();
-                input["cwd"] = Value::String(cwd.inferred_native_path_string());
+                if let Some(workspace_cwd) = input.get_mut("workspace_cwd") {
+                    *workspace_cwd = Value::String(cwd.inferred_native_path_string());
+                }
+                let effective_cwd = tool_cwd.as_ref().unwrap_or(cwd);
+                input["cwd"] = Value::String(effective_cwd.inferred_native_path_string());
                 input["transcript_path"] = Value::Null;
                 if let Some(path) = input.get_mut("agent_transcript_path") {
                     *path = Value::Null;
@@ -147,6 +154,11 @@ impl std::fmt::Display for HandlerSourcePath {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConfiguredHandlerKind {
+    WindowsGuard {
+        argv: Vec<String>,
+        env: HashMap<String, String>,
+        trusted: bool,
+    },
     Command {
         command: String,
         env: HashMap<String, String>,
@@ -162,6 +174,7 @@ pub(crate) enum ConfiguredHandlerKind {
 
 #[derive(Debug)]
 pub(crate) struct HandlerRunResult {
+    pub encrypted_context: Vec<crate::HookContextPayload>,
     pub structured_content: Option<serde_json::Value>,
     pub context_metadata: codex_protocol::models::ContentItemMetadata,
     pub started_at: i64,
@@ -174,6 +187,30 @@ pub(crate) struct HandlerRunResult {
 }
 
 impl ConfiguredHandler {
+    fn event_input<'a>(&self, input: &'a Value) -> Cow<'a, Value> {
+        let mut scoped = self.source_path.event_input(input);
+        let marker = "tool_target_is_remote";
+        let patch = input["tool_name"] == "apply_patch"
+            && matches!(
+                self.event_name,
+                HookEventName::PreToolUse | HookEventName::PostToolUse
+            );
+        if self.handler_type() == HookHandlerType::McpTool {
+            // The MCP server may run on a different filesystem from its configuration.
+            if (patch || input.get(marker).is_some()) && input[marker] != true {
+                scoped.to_mut()[marker] = Value::Bool(true);
+            }
+        } else if matches!(self.source_path, HandlerSourcePath::Environment { .. }) {
+            // Single-target events reach only the target's environment-owned command hooks.
+            if patch && let Some(value) = scoped.to_mut().get_mut(marker) {
+                *value = Value::Bool(false);
+            } else if let Some(fields) = scoped.to_mut().as_object_mut() {
+                fields.remove(marker);
+            }
+        }
+        scoped
+    }
+
     /// Internal memory work runs policy and executor hooks, not user or project hooks.
     pub(crate) fn runs_for_memory_consolidation(&self) -> bool {
         matches!(self.source_path, HandlerSourcePath::ExecutorScoped { .. })
@@ -201,6 +238,7 @@ impl ConfiguredHandler {
         match self.kind {
             ConfiguredHandlerKind::Command { r#async: true, .. } => HookExecutionMode::Async,
             ConfiguredHandlerKind::Command { r#async: false, .. }
+            | ConfiguredHandlerKind::WindowsGuard { .. }
             | ConfiguredHandlerKind::McpTool { .. } => HookExecutionMode::Sync,
         }
     }
@@ -208,6 +246,18 @@ impl ConfiguredHandler {
     /// Only synchronous hooks can apply control effects.
     pub(crate) fn can_apply_control_effects(&self) -> bool {
         self.execution_mode() == HookExecutionMode::Sync
+    }
+
+    pub(crate) fn failure_block_reason(&self) -> Option<String> {
+        (self.on_failure == HookFailurePolicy::Block
+            && self.can_apply_control_effects()
+            && self.event_name != HookEventName::SessionEnd)
+            .then(|| {
+                format!(
+                    "{:?} hook failed. This hook is configured to block continuation on failure.",
+                    self.event_name
+                )
+            })
     }
 
     pub fn run_id(&self) -> String {
@@ -240,7 +290,9 @@ impl ConfiguredHandler {
 
     fn handler_type(&self) -> HookHandlerType {
         match &self.kind {
-            ConfiguredHandlerKind::Command { .. } => HookHandlerType::Command,
+            ConfiguredHandlerKind::Command { .. } | ConfiguredHandlerKind::WindowsGuard { .. } => {
+                HookHandlerType::Command
+            }
             ConfiguredHandlerKind::McpTool { .. } => HookHandlerType::McpTool,
         }
     }
@@ -377,9 +429,27 @@ impl ClaudeHooksEngine {
                     input,
                     timeout_sec,
                     status_message,
+                    on_failure,
+                    // Executor-scoped cleanup events cannot emit additionalContext.
+                    additional_context_limit: _,
                 } = handler
                 else {
                     unreachable!("allowlisted executor handler must be an MCP tool");
+                };
+
+                let on_failure = match on_failure.unwrap_or_default() {
+                    HookFailurePolicy::Continue => HookFailurePolicy::Continue,
+                    HookFailurePolicy::Block => {
+                        tracing::warn!(
+                            plugin_id = %source.plugin_id.as_key(),
+                            environment_id = %source.environment_id,
+                            manifest_path = %source.manifest_path,
+                            source_relative_path = %source.source_relative_path,
+                            ?event_name,
+                            "executor-scoped hooks always run asynchronously; ignoring unsupported onFailure:block and running cleanup with onFailure:continue"
+                        );
+                        HookFailurePolicy::Continue
+                    }
                 };
 
                 // Bundled plugins can share a cleanup target; run it once per event
@@ -404,6 +474,7 @@ impl ClaudeHooksEngine {
                     matcher: None,
                     timeout_sec: timeout_sec.unwrap_or(5).max(1),
                     status_message,
+                    on_failure,
                     additional_context_limit: Default::default(),
                     source_path: HandlerSourcePath::ExecutorScoped {
                         plugin_id: source.plugin_id.clone(),

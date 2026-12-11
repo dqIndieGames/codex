@@ -56,6 +56,9 @@ use crate::mcp::HookMcpCall;
 use crate::mcp::HookMcpExecutor;
 use crate::mcp::HookMcpOutput;
 
+#[path = "failure_policy_tests.rs"]
+mod failure_policy;
+
 fn cwd() -> AbsolutePathBuf {
     AbsolutePathBuf::current_dir().expect("current dir")
 }
@@ -100,6 +103,7 @@ fn permission_request_timeout_only_counts_synchronous_handlers() {
         matcher: None,
         timeout_sec: 5,
         status_message: None,
+        on_failure: Default::default(),
         additional_context_limit: Default::default(),
         source_path: cwd().join("hooks.json").into(),
         source: HookSource::User,
@@ -156,10 +160,12 @@ fn pre_tool_use_hook_events(command: impl Into<String>) -> HookEventsToml {
             matcher: Some("^Bash$".to_string()),
             hooks: vec![HookHandlerConfig::Command {
                 command: command.into(),
+                windows_guard_argv: None,
                 command_windows: None,
                 timeout_sec: Some(10),
                 r#async: false,
                 status_message: Some("checking".to_string()),
+                on_failure: None,
                 additional_context_limit: None,
             }],
         }],
@@ -252,6 +258,67 @@ fn required_hooks_stack(
         },
     )
     .expect("config layer stack")
+}
+
+#[test]
+fn recorded_review_selects_only_synchronous_hooks_without_changing_live_selection() {
+    let temp = tempdir().expect("create temp dir");
+    let mut events = pre_tool_use_hook_events("echo synchronous");
+    events.pre_tool_use[0]
+        .hooks
+        .push(HookHandlerConfig::Command {
+            command: "echo asynchronous".to_string(),
+            command_windows: None,
+            timeout_sec: Some(10),
+            r#async: true,
+            status_message: None,
+            on_failure: None,
+            additional_context_limit: None,
+        });
+    let config_layer_stack = required_hooks_stack(
+        managed_hooks_for_current_platform(temp.path(), events),
+        RequirementSource::LegacyManagedConfigTomlFromMdm,
+    );
+    let (hooks, _result_receiver) = crate::Hooks::new(
+        crate::HooksConfig {
+            feature_enabled: true,
+            config_layer_stack: Some(config_layer_stack),
+            ..Default::default()
+        },
+        ThreadId::new(),
+        mcp_executor(),
+    )
+    .expect("load synchronous and asynchronous hooks");
+    let request = PreToolUseRequest {
+        session_id: ThreadId::new(),
+        turn_id: "turn-1".to_string(),
+        subagent: None,
+        cwd: cwd(),
+        tool_cwd: None,
+        transcript_path: None,
+        model: "gpt-test".to_string(),
+        permission_mode: "default".to_string(),
+        tool_name: "Bash".to_string(),
+        matcher_aliases: Vec::new(),
+        tool_use_id: "tool-1".to_string(),
+        parent_tool_use_id: None,
+        tool_target_is_remote: None,
+        tool_input: serde_json::json!({"command": "echo hello"}),
+        review_only: false,
+    };
+    let live = hooks.preview_pre_tool_use(&request);
+    assert_eq!(
+        live.iter()
+            .map(|run| run.execution_mode)
+            .collect::<Vec<_>>(),
+        vec![HookExecutionMode::Sync, HookExecutionMode::Async],
+    );
+    let recorded = PreToolUseRequest {
+        review_only: true,
+        ..request.clone()
+    };
+    assert_eq!(hooks.preview_pre_tool_use(&recorded), vec![live[0].clone()]);
+    assert_eq!(hooks.preview_pre_tool_use(&request), live);
 }
 
 #[test]
@@ -410,6 +477,8 @@ fn required_managed_mcp_hooks_reject_empty_targets() {
                 input: Default::default(),
                 timeout_sec: None,
                 status_message: None,
+                on_failure: None,
+                additional_context_limit: None,
             }],
         }],
         ..Default::default()
@@ -450,6 +519,8 @@ fn required_managed_session_end_mcp_hooks_reject_startup() {
                 input: Default::default(),
                 timeout_sec: None,
                 status_message: None,
+                on_failure: None,
+                additional_context_limit: None,
             }],
         }],
         ..Default::default()
@@ -584,10 +655,12 @@ with Path(r"{log_path}").open("a", encoding="utf-8") as handle:
                 matcher: Some("^Bash$".to_string()),
                 hooks: vec![HookHandlerConfig::Command {
                     command: format!("python3 {}", script_path.display()),
+                    windows_guard_argv: None,
                     command_windows: None,
                     timeout_sec: Some(10),
                     r#async: false,
                     status_message: Some("checking".to_string()),
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -653,7 +726,10 @@ with Path(r"{log_path}").open("a", encoding="utf-8") as handle:
         tool_name: "Bash".to_string(),
         matcher_aliases: Vec::new(),
         tool_use_id: "tool-1".to_string(),
+        parent_tool_use_id: None,
+        tool_target_is_remote: None,
         tool_input: serde_json::json!({ "command": "echo hello" }),
+        review_only: false,
     });
     assert_eq!(preview.len(), 1);
     assert_eq!(
@@ -674,7 +750,10 @@ with Path(r"{log_path}").open("a", encoding="utf-8") as handle:
             tool_name: "Bash".to_string(),
             matcher_aliases: Vec::new(),
             tool_use_id: "tool-1".to_string(),
+            parent_tool_use_id: None,
+            tool_target_is_remote: None,
             tool_input: serde_json::json!({ "command": "echo hello" }),
+            review_only: false,
         })
         .await;
 
@@ -697,10 +776,12 @@ async fn requirements_managed_hooks_execute_windows_command_override() {
                 matcher: Some("^Bash$".to_string()),
                 hooks: vec![HookHandlerConfig::Command {
                     command: "exit 17".to_string(),
+                    windows_guard_argv: None,
                     command_windows: Some("exit /B 19".to_string()),
                     timeout_sec: Some(10),
                     r#async: false,
                     status_message: Some("checking".to_string()),
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -749,7 +830,10 @@ async fn requirements_managed_hooks_execute_windows_command_override() {
             tool_name: "Bash".to_string(),
             matcher_aliases: Vec::new(),
             tool_use_id: "tool-1".to_string(),
+            parent_tool_use_id: None,
+            tool_target_is_remote: None,
             tool_input: serde_json::json!({ "command": "echo hello" }),
+            review_only: false,
         })
         .await;
 
@@ -779,10 +863,12 @@ fn unknown_requirement_source_hooks_stay_managed() {
                 matcher: Some("^Bash$".to_string()),
                 hooks: vec![HookHandlerConfig::Command {
                     command: "python3 /tmp/managed.py".to_string(),
+                    windows_guard_argv: None,
                     command_windows: None,
                     timeout_sec: Some(10),
                     r#async: false,
                     status_message: Some("checking".to_string()),
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -850,10 +936,12 @@ fn user_disablement_filters_non_managed_hooks_but_not_managed_hooks() {
                 matcher: Some("^Bash$".to_string()),
                 hooks: vec![HookHandlerConfig::Command {
                     command: "python3 /tmp/managed.py".to_string(),
+                    windows_guard_argv: None,
                     command_windows: None,
                     timeout_sec: Some(10),
                     r#async: false,
                     status_message: Some("checking".to_string()),
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -1099,10 +1187,12 @@ fn requirements_managed_hooks_load_when_managed_dir_is_missing() {
                 matcher: Some("^Bash$".to_string()),
                 hooks: vec![HookHandlerConfig::Command {
                     command: "echo hi".to_string(),
+                    windows_guard_argv: None,
                     command_windows: None,
                     timeout_sec: Some(10),
                     r#async: false,
                     status_message: Some("checking".to_string()),
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -1152,7 +1242,10 @@ fn requirements_managed_hooks_load_when_managed_dir_is_missing() {
         tool_name: "Bash".to_string(),
         matcher_aliases: Vec::new(),
         tool_use_id: "tool-1".to_string(),
+        parent_tool_use_id: None,
+        tool_target_is_remote: None,
         tool_input: serde_json::json!({ "command": "echo hello" }),
+        review_only: false,
     });
     assert_eq!(preview.len(), 1);
     assert_eq!(
@@ -1459,7 +1552,8 @@ fn allow_managed_hooks_only_keeps_managed_requirement_and_config_layer_hooks() {
             .iter()
             .map(|handler| match &handler.kind {
                 ConfiguredHandlerKind::Command { command, .. } => Some(command.as_str()),
-                ConfiguredHandlerKind::McpTool { .. } => None,
+                ConfiguredHandlerKind::McpTool { .. }
+                | ConfiguredHandlerKind::WindowsGuard { .. } => None,
             })
             .collect::<Vec<_>>(),
         vec![
@@ -1586,7 +1680,10 @@ fn discovers_hooks_from_json_and_toml_in_the_same_layer() {
         tool_name: "Bash".to_string(),
         matcher_aliases: Vec::new(),
         tool_use_id: "tool-1".to_string(),
+        parent_tool_use_id: None,
+        tool_target_is_remote: None,
         tool_input: serde_json::json!({ "command": "echo hello" }),
+        review_only: false,
     });
     assert_eq!(preview.len(), 2);
     assert_eq!(
@@ -1684,7 +1781,10 @@ fn profile_user_layers_load_shared_hooks_json_once() {
         tool_name: "Bash".to_string(),
         matcher_aliases: Vec::new(),
         tool_use_id: "tool-1".to_string(),
+        parent_tool_use_id: None,
+        tool_target_is_remote: None,
         tool_input: serde_json::json!({ "command": "echo hello" }),
+        review_only: false,
     });
     assert_eq!(preview.len(), 1);
     assert_eq!(
@@ -1885,6 +1985,8 @@ fn bundled_cleanup_trust_does_not_extend_to_other_handlers() {
             input: Default::default(),
             timeout_sec: None,
             status_message: None,
+            on_failure: None,
+            additional_context_limit: None,
         },
         HookHandlerConfig::McpTool {
             server: "other_server".to_string(),
@@ -1892,13 +1994,17 @@ fn bundled_cleanup_trust_does_not_extend_to_other_handlers() {
             input: Default::default(),
             timeout_sec: None,
             status_message: None,
+            on_failure: None,
+            additional_context_limit: None,
         },
         HookHandlerConfig::Command {
             command: "echo cleanup".to_string(),
+            windows_guard_argv: None,
             command_windows: None,
             timeout_sec: None,
             r#async: false,
             status_message: None,
+            on_failure: None,
             additional_context_limit: None,
         },
     ]);
@@ -1976,6 +2082,8 @@ fn local_hosted_app_cleanup_hooks_require_saved_trust() {
         input: Default::default(),
         timeout_sec: None,
         status_message: None,
+        on_failure: None,
+        additional_context_limit: None,
     };
     let discovered = super::discovery::discover_handlers(
         /*config_layer_stack*/ None,
@@ -2070,10 +2178,12 @@ fn disabled_hooks_feature_keeps_builtin_cleanup_but_not_trusted_plugin_hooks() {
     source.plugin_root = AbsolutePathBuf::try_from(temp.path()).expect("plugin root");
     source.hooks.stop[0].hooks.push(HookHandlerConfig::Command {
         command: "echo ordinary hook".to_string(),
+        windows_guard_argv: None,
         command_windows: None,
         timeout_sec: None,
         r#async: false,
         status_message: None,
+        on_failure: None,
         additional_context_limit: None,
     });
     let stack = trusted_plugin_hook_stack(cwd().join("config.toml"), &[source.clone()]);
@@ -2139,10 +2249,12 @@ print(json.dumps({
                 matcher: Some("Bash".to_string()),
                 hooks: vec![HookHandlerConfig::Command {
                     command: format!("python3 {}", script_path.display()),
+                    windows_guard_argv: None,
                     command_windows: None,
                     timeout_sec: Some(10),
                     r#async: false,
                     status_message: None,
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -2178,7 +2290,10 @@ print(json.dumps({
         tool_name: "Bash".to_string(),
         matcher_aliases: Vec::new(),
         tool_use_id: "tool-1".to_string(),
+        parent_tool_use_id: None,
+        tool_target_is_remote: None,
         tool_input: serde_json::json!({ "command": "echo hello" }),
+        review_only: false,
     });
     assert_eq!(preview.len(), 1);
     assert_eq!(preview[0].source, HookSource::Plugin);
@@ -2214,7 +2329,10 @@ print(json.dumps({
             tool_name: "Bash".to_string(),
             matcher_aliases: Vec::new(),
             tool_use_id: "tool-1".to_string(),
+            parent_tool_use_id: None,
+            tool_target_is_remote: None,
             tool_input: serde_json::json!({ "command": "echo hello" }),
+            review_only: false,
         })
         .await;
 
@@ -2266,10 +2384,12 @@ fn plugin_hook_sources_expand_plugin_placeholders() {
                     command:
                         "run ${PLUGIN_ROOT} ${CLAUDE_PLUGIN_ROOT} ${PLUGIN_DATA} ${CLAUDE_PLUGIN_DATA}"
                             .to_string(),
+                    windows_guard_argv: None,
                     command_windows: None,
                     timeout_sec: Some(5),
                     r#async: false,
                     status_message: None,
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -2357,8 +2477,12 @@ impl HookMcpExecutor for StaticMcpExecutor {
                 .clone();
             self.calls.lock().expect("lock MCP calls").push(call);
             Ok(HookMcpOutput {
-                text: output,
-                structured_content: None,
+                result: codex_protocol::mcp::CallToolResult {
+                    content: vec![serde_json::json!({"type":"text","text":output})],
+                    structured_content: None,
+                    meta: None,
+                    is_error: None,
+                },
                 source_tool_namespace: None,
             })
         }
@@ -2418,6 +2542,8 @@ fn executor_stop_hook_fixture() -> (
                     .expect("executor hook input"),
                     timeout_sec: None,
                     status_message: None,
+                    on_failure: None,
+                    additional_context_limit: None,
                 }],
             }],
             ..Default::default()
@@ -2433,6 +2559,7 @@ fn executor_stop_hook_fixture() -> (
             matcher: None,
             timeout_sec: 5,
             status_message: None,
+            on_failure: Default::default(),
             additional_context_limit: Default::default(),
             source_path: HandlerSourcePath::ExecutorScoped {
                 plugin_id: PluginId::parse("computer-use@openai-bundled").expect("valid plugin ID"),
@@ -2505,6 +2632,85 @@ async fn wait_for_mcp_calls(calls: &Arc<Mutex<Vec<HookMcpCall>>>, count: usize) 
 }
 
 #[tokio::test]
+async fn executor_stop_hooks_normalize_blocking_policy_without_dropping_cleanup() {
+    let (_, _, _, _, source) = executor_stop_hook_fixture();
+    let valid_group = source.hooks.stop[0].clone();
+    let mut blocking_group = valid_group.clone();
+    let HookHandlerConfig::McpTool { on_failure, .. } = &mut blocking_group.hooks[0] else {
+        panic!("expected an MCP tool hook");
+    };
+    *on_failure = Some(super::HookFailurePolicy::Block);
+    assert!(codex_plugin::is_allowlisted_bundled_cleanup_hook(
+        &source.plugin_id.as_key(),
+        HookEventName::Stop,
+        /*matcher*/ None,
+        &blocking_group.hooks[0],
+        /*app_connector_id*/ None,
+    ));
+
+    let mut mixed_group = blocking_group.clone();
+    mixed_group.hooks.extend(valid_group.hooks.clone());
+    for groups in [
+        vec![blocking_group.clone()],
+        vec![mixed_group],
+        vec![blocking_group, valid_group],
+    ] {
+        let (mut engine, calls, request, expected_call, mut source) = executor_stop_hook_fixture();
+        let expected_handlers = Arc::clone(&engine.handlers);
+        source.hooks.stop = groups;
+        engine.set_executor_hooks(vec![source]);
+        assert_eq!(engine.handlers, expected_handlers);
+
+        let outcome = engine.run_stop(request).await;
+        assert!(!outcome.should_block);
+        wait_for_mcp_calls(&calls, /*count*/ 1).await;
+        assert_eq!(*calls.lock().expect("lock MCP calls"), vec![expected_call]);
+    }
+}
+
+#[test]
+fn mcp_patch_hooks_treat_target_filesystem_as_unverified() {
+    let (engine, ..) = executor_stop_hook_fixture();
+    let mut handler = engine.handlers[0].clone();
+    let controller = HandlerSourcePath::Local(cwd().join("hooks.json"));
+    let environment = HandlerSourcePath::Environment {
+        environment_id: "remote".to_string(),
+        cwd: PathUri::parse("file:///workspace").expect("workspace URI"),
+        tool_cwd: None,
+        source_path: PathUri::parse("file:///workspace/requirements.toml").expect("source URI"),
+    };
+    let sources = [
+        (controller.clone(), Some(false)),
+        (environment, Some(true)),
+        (handler.source_path.clone(), Some(false)),
+        (controller, None),
+    ];
+    let template = serde_json::from_value(serde_json::json!({
+        "remote": "${tool_target_is_remote}",
+        "message": "remote=${tool_target_is_remote}",
+    }))
+    .expect("MCP template");
+    for event in [HookEventName::PreToolUse, HookEventName::PostToolUse] {
+        handler.event_name = event;
+        for (source, marker) in &sources {
+            handler.source_path = source.clone();
+            let mut input = serde_json::json!({"tool_name": "apply_patch"});
+            if let Some(marker) = marker {
+                input["tool_target_is_remote"] = (*marker).into();
+            }
+            let input = handler.event_input(&input);
+            let arguments = super::mcp_runner::expand_mcp_argument_template(&template, &input)
+                .expect("expand MCP input");
+            assert_eq!(
+                serde_json::Value::Object(arguments),
+                serde_json::json!({"remote": true, "message": "remote=true"}),
+                "{source} {event:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn subagent_stop_paths_are_scoped_to_each_hook() {
     let (mut engine, calls, mut request, _, _) = executor_stop_hook_fixture();
     let local_cwd = request.cwd.clone();
@@ -2539,6 +2745,7 @@ async fn subagent_stop_paths_are_scoped_to_each_hook() {
         source_path: HandlerSourcePath::Environment {
             environment_id: "remote".to_string(),
             cwd: PathUri::parse("file:///C:/team%20workspace").expect("Windows working directory"),
+            tool_cwd: None,
             source_path: PathUri::parse("file:///C:/team%20workspace/requirements.toml")
                 .expect("Windows source path"),
         },
@@ -2599,6 +2806,7 @@ async fn executor_stop_hooks_run_unless_regular_hooks_block_without_stopping() {
         matcher: None,
         timeout_sec: 30,
         status_message: None,
+        on_failure: Default::default(),
         additional_context_limit: Default::default(),
         source_path: cwd().join("hooks.json").into(),
         source: HookSource::User,
@@ -2638,6 +2846,7 @@ async fn executor_stop_hooks_run_unless_regular_hooks_block_without_stopping() {
         matcher: None,
         timeout_sec: 30,
         status_message: None,
+        on_failure: Default::default(),
         additional_context_limit: Default::default(),
         source_path: cwd().join("hooks.json").into(),
         source: HookSource::User,
@@ -2864,8 +3073,12 @@ async fn executor_stop_hooks_do_not_delay_stop_completion() {
                 self.started.notify_one();
                 self.release.notified().await;
                 Ok(HookMcpOutput {
-                    text: String::new(),
-                    structured_content: None,
+                    result: codex_protocol::mcp::CallToolResult {
+                        content: vec![serde_json::json!({"type":"text","text":String::new()})],
+                        structured_content: None,
+                        meta: None,
+                        is_error: None,
+                    },
                     source_tool_namespace: None,
                 })
             }
@@ -2940,7 +3153,10 @@ async fn mcp_tool_hooks_expand_event_input_and_apply_pre_tool_decisions() {
         tool_name: "Bash".to_string(),
         matcher_aliases: Vec::new(),
         tool_use_id: "tool-1".to_string(),
+        parent_tool_use_id: None,
+        tool_target_is_remote: None,
         tool_input: serde_json::json!({ "command": "rm important.txt" }),
+        review_only: false,
     };
     let calls = Arc::new(Mutex::new(Vec::new()));
     let executor = StaticMcpExecutor {

@@ -16,6 +16,7 @@ use super::LocalThreadStore;
 use super::create_thread;
 use crate::AppendThreadItemsParams;
 use crate::CreateThreadParams;
+use crate::InheritedHistoryVisibility;
 use crate::ResumeThreadParams;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
@@ -27,6 +28,11 @@ pub(super) async fn create_thread(
     store: &LocalThreadStore,
     params: CreateThreadParams,
 ) -> ThreadStoreResult<()> {
+    if params.inherited_history_visibility == InheritedHistoryVisibility::ModelContextOnly {
+        return Err(ThreadStoreError::Unsupported {
+            operation: "model_context_only_inherited_history",
+        });
+    }
     let thread_id = params.thread_id;
     let inherited_cursor = if params.initial_window_id.allocation().is_some()
         && let (Some(parent), Some(base)) = (params.forked_from_id, params.history_base)
@@ -519,13 +525,6 @@ pub(super) async fn unpersisted_session_meta(
     thread_id: ThreadId,
 ) -> Option<(PathBuf, SessionMeta)> {
     let (recorder, _, _) = live_writer_parts(store, thread_id).await.ok()?;
-    // Materialized reads should not queue behind unrelated transcript writes.
-    if codex_rollout::existing_rollout_path(recorder.rollout_path())
-        .await
-        .is_some()
-    {
-        return None;
-    }
     // A writer may finish shutdown after lookup; durable reads remain the fallback.
     let meta = recorder.unpersisted_session_meta().await.ok()??;
     Some((recorder.rollout_path().to_path_buf(), meta))
@@ -561,7 +560,9 @@ async fn write_and_project(
         RolloutWriteOp::Persist => recorder.persist().await.map_err(thread_store_io_error)?,
         RolloutWriteOp::Flush => recorder.flush().await.map_err(thread_store_io_error)?,
     }
-    if matches!(history_mode, ThreadHistoryMode::Paginated) {
+    if matches!(history_mode, ThreadHistoryMode::Paginated)
+        && !store.config.sqlite.prefers_rollback_journal().await
+    {
         // SQLite is a rebuildable view and must never get ahead of canonical history.
         let rollout_path = recorder.rollout_path();
         // Only the plain file's length is a decoded JSONL byte offset.

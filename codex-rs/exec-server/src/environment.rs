@@ -99,8 +99,9 @@ pub enum ConnectionAttemptOutcome {
 ///
 /// Ordinary remote environments begin connecting when added to the manager.
 /// Provisioned remote environments connect only after they are selected for use;
-/// their deferred transport waits for provisioning to complete first. Filesystem
-/// and execution backends share the resulting startup and reconnect as needed.
+/// their Noise handshake can overlap provisioning. The exec-server session and
+/// its metadata are initialized after provisioning succeeds. Filesystem and
+/// execution backends share the resulting startup and reconnect as needed.
 #[derive(Debug)]
 pub struct EnvironmentManager {
     default_environment: Option<String>,
@@ -408,6 +409,12 @@ impl EnvironmentManager {
         self.local_environment.as_ref().map(Arc::clone)
     }
 
+    /// Whether the host configured a local runtime at startup. A local app can
+    /// retain this runtime even when it exposes only remote executors.
+    pub fn has_local_runtime(&self) -> bool {
+        self.local_environment.is_some() || self.local_runtime_paths.is_some()
+    }
+
     /// Returns a named environment instance.
     pub fn get_environment(&self, environment_id: &str) -> Option<Arc<Environment>> {
         self.environments
@@ -436,7 +443,9 @@ impl EnvironmentManager {
     /// the first error until a Ready report arrives; a late failure cannot replace Ready. Invalid
     /// Ready information fails an existing Pending environment but does not create a missing one.
     ///
-    /// This only updates provisioning. The connection starts when the environment is selected.
+    /// The owner reports Ready when setup permits session initialization. The executor may
+    /// still be offline. Once selected, the client retries offline lookups for a bounded time
+    /// and checks the current executor identity before reusing an early connection.
     pub fn report_environment_provisioning_status(
         &self,
         environment_id: String,
@@ -1020,6 +1029,19 @@ impl Environment {
             )
         })?;
         client.refresh_connection().await
+    }
+
+    /// Permanently retires this remote environment's connection and cancels attempts to connect.
+    ///
+    /// Existing handles share the retirement. Concurrent callers wait for the same
+    /// cleanup, and reconnecting requires a new environment instance.
+    pub async fn retire_connection(&self) -> Result<(), ExecServerError> {
+        let client = self.remote_client.as_ref().ok_or_else(|| {
+            ExecServerError::Protocol(
+                "connection retirement requires a remote environment".to_owned(),
+            )
+        })?;
+        client.retire_connection().await
     }
 
     /// Fetches uncached metadata, connecting or waiting for recovery as needed.
@@ -1883,6 +1905,7 @@ mod tests {
         let environment = manager
             .get_environment("executor-a")
             .expect("first remote environment");
+        let retained_filesystem = environment.get_filesystem();
         let (observed_tx, mut observed_rx) = tokio::sync::mpsc::unbounded_channel();
         environment.observe_connection_attempts(move |_, outcome| {
             observed_tx
@@ -1923,6 +1946,7 @@ mod tests {
         })
         .await
         .expect("replacing the environment should cancel its startup task");
+        drop(retained_filesystem);
         assert_eq!(
             observed_rx.try_recv(),
             Ok(super::ConnectionAttemptOutcome::Cancelled)

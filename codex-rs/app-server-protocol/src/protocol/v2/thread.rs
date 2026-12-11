@@ -11,6 +11,7 @@ use super::ThreadRealtimeItem;
 use super::ThreadSection;
 use super::ThreadSectionAppearance;
 use super::ThreadSource;
+use super::ThreadTurnMetadataPage;
 use super::Turn;
 use super::TurnEnvironmentParams;
 use super::TurnError;
@@ -62,6 +63,13 @@ pub enum ThreadStartSource {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadStartParams {
+    /// Select MCP with true or native web search with false.
+    /// If Apps is unavailable or managed settings require standalone search,
+    /// Core uses native routing, including its existing hosted fallback.
+    /// Omit to use existing routing.
+    #[experimental("thread/start.useSearchMcp")]
+    #[ts(optional = nullable)]
+    pub use_search_mcp: Option<bool>,
     #[ts(optional = nullable)]
     pub model: Option<String>,
     #[ts(optional = nullable)]
@@ -146,8 +154,7 @@ pub struct ThreadStartParams {
     ///
     /// Omitted selects the default environment when environment access is
     /// enabled. Empty disables environment access for turns that do not
-    /// provide a turn override. Non-empty selects the first environment as the
-    /// current turn environment.
+    /// provide a turn override. Only a sole selection is the default.
     #[experimental("thread/start.environments")]
     #[ts(optional = nullable)]
     pub environments: Option<Vec<TurnEnvironmentParams>>,
@@ -317,6 +324,22 @@ pub struct ThreadSettingsUpdateParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadSettingsUpdateResponse {}
 
+/// Add a prepared environment to a thread during the specified active turn.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct ThreadEnvironmentAttachParams {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub environment_id: String,
+    pub cwd: LegacyAppPathString,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadEnvironmentAttachResponse {}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -327,7 +350,7 @@ pub struct ThreadSettings {
     #[schemars(with = "codex_utils_absolute_path::AbsolutePathBuf")]
     #[ts(as = "codex_utils_absolute_path::AbsolutePathBuf")]
     pub cwd: LegacyAppPathString,
-    /// Environments configured for future turns, in priority order, primary first.
+    /// Environments configured for future turns. Only a sole selection is the default.
     /// `null` means the server does not expose the selection; [] means none are selected.
     #[experimental("thread/settings.environments")]
     #[serde(default)]
@@ -382,6 +405,13 @@ pub struct ThreadSettingsUpdatedNotification {
 ///
 /// Prefer using thread_id whenever possible.
 pub struct ThreadResumeParams {
+    /// Select MCP with true or native web search with false.
+    /// If Apps is unavailable or managed settings require standalone search,
+    /// Core uses native routing, including its existing hosted fallback.
+    /// Omit to use existing routing.
+    #[experimental("thread/resume.useSearchMcp")]
+    #[ts(optional = nullable)]
+    pub use_search_mcp: Option<bool>,
     pub thread_id: String,
 
     /// [UNSTABLE] FOR CODEX CLOUD - DO NOT USE.
@@ -557,7 +587,7 @@ pub struct TurnsPage {
 impl From<ThreadTurnsListResponse> for TurnsPage {
     fn from(response: ThreadTurnsListResponse) -> Self {
         Self {
-            data: response.data,
+            data: response.data.into_iter().map(|entry| entry.turn).collect(),
             next_cursor: response.next_cursor,
             backwards_cursor: response.backwards_cursor,
         }
@@ -578,6 +608,13 @@ impl From<ThreadTurnsListResponse> for TurnsPage {
 ///
 /// Prefer using thread_id whenever possible.
 pub struct ThreadForkParams {
+    /// Select MCP with true or native web search with false.
+    /// If Apps is unavailable or managed settings require standalone search,
+    /// Core uses native routing, including its existing hosted fallback.
+    /// Omit to use existing routing.
+    #[experimental("thread/fork.useSearchMcp")]
+    #[ts(optional = nullable)]
+    pub use_search_mcp: Option<bool>,
     pub thread_id: String,
 
     /// Start from the loaded parent's effective config, tools, environments, and
@@ -764,11 +801,15 @@ pub struct ThreadArchiveParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadArchiveResponse {}
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadDeleteParams {
     pub thread_id: String,
+    /// Verified saved TUI side chats to include in the same deletion.
+    #[experimental("thread/delete.savedSideChatIds")]
+    #[ts(optional = nullable)]
+    pub saved_side_chat_ids: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -1917,21 +1958,60 @@ pub struct ThreadReadResponse {
 /// Sequential calls on the same loaded thread can reuse Guardian history across
 /// direct reviews and live approvals. The reviewer keeps a separate conversation
 /// from the actor and follows the parent thread's normal persistence settings.
-/// A retry evaluates the final call again under the current policy.
+/// A retry evaluates the supplied call again under the current policy.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadGuardianReviewParams {
     pub thread_id: String,
+    /// A plaintext Responses API function_call or custom_tool_call to assess against
+    /// the idle thread's history. The call is neither appended nor executed.
+    pub tool_call: Box<ResponseItem>,
+    /// Supply parent evidence for the injected worker history on an ephemeral thread.
+    #[ts(optional = nullable)]
+    pub root_evidence: Option<GuardianRootEvidence>,
+}
+
+/// Parent evidence is scoped to this review. Inject the worker history with thread/inject_items.
+#[derive(Serialize, Deserialize, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct GuardianRootEvidence {
+    /// Bounded parent messages in recorded order.
+    pub messages: Vec<GuardianRootEvidenceMessage>,
+    pub missing_user_instructions: bool,
+    pub missing_assistant_context: bool,
+}
+
+impl std::fmt::Debug for GuardianRootEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardianRootEvidence")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, JsonSchema, TS)]
+#[serde(
+    tag = "role",
+    content = "text",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+#[ts(export_to = "v2/")]
+pub enum GuardianRootEvidenceMessage {
+    User(String),
+    Assistant(String),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadGuardianReviewResponse {
+    /// True if Codex used the supplied root evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub used_root_evidence: bool,
     pub call_id: String,
-    /// Null when current policy or a remembered approval skips review.
-    pub assessment: Option<ThreadGuardianAssessment>,
+    pub assessment: ThreadGuardianAssessment,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -2001,15 +2081,38 @@ pub struct ThreadTurnsListParams {
     #[ts(optional = nullable)]
     pub sort_direction: Option<SortDirection>,
     /// How much item detail to include for each returned turn; defaults to summary.
+    /// With experimental API enabled, summary turns can also carry saved metadata.
     #[ts(optional = nullable)]
     pub items_view: Option<TurnItemsView>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadTurnsListTurn {
+    #[serde(flatten)]
+    pub turn: Turn,
+    /// First page of metadata for this turn. Null means metadata is unavailable.
+    /// An empty page with no continuation means extraction found no records.
+    /// Continue via `thread/metadata/list` with this turn ID and the page's cursor.
+    #[experimental("thread/turns/list.metadata")]
+    pub metadata: Option<ThreadTurnMetadataPage>,
+}
+
+impl From<Turn> for ThreadTurnsListTurn {
+    fn from(turn: Turn) -> Self {
+        Self {
+            turn,
+            metadata: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadTurnsListResponse {
-    pub data: Vec<Turn>,
+    pub data: Vec<ThreadTurnsListTurn>,
     /// Opaque cursor to pass to the next call to continue after the last turn.
     /// if None, there are no more turns to return.
     pub next_cursor: Option<String>,

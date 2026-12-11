@@ -1,5 +1,7 @@
 //! Projects filesystem permissions for each sandbox, preserving mutable paths where the backend binds them.
 
+use super::FileSystemAccessMode;
+use super::FileSystemSandboxEntry;
 use super::FileSystemSandboxPolicy;
 use super::LocalPolicyContext;
 use super::normalize_effective_absolute_path;
@@ -17,13 +19,32 @@ pub enum FileSystemPolicyProjection {
     PreserveMutableRoots,
     /// Inherit root metadata writes from the root mount and retain literal paths for read denials.
     LinuxMounts,
+    /// Only configured restrictions can make a host executable eligible to run before confinement.
+    PreSandboxExecutable,
 }
 
 impl FileSystemPolicyProjection {
     pub(super) fn resolve_writable_path(self, path: AbsolutePathBuf) -> AbsolutePathBuf {
         match self {
-            Self::Native | Self::LinuxMounts => normalize_effective_absolute_path(path),
+            Self::Native | Self::LinuxMounts | Self::PreSandboxExecutable => {
+                normalize_effective_absolute_path(path)
+            }
             Self::PreserveMutableRoots => path.normalize_system_aliases().unwrap_or(path),
+        }
+    }
+}
+
+/// Compatibility queries keep configured roots separate from launch restrictions.
+#[derive(Clone, Copy)]
+pub(super) enum RootResolution {
+    Compatibility(FileSystemPolicyProjection),
+    Policy(FileSystemPolicyProjection),
+}
+
+impl RootResolution {
+    pub(super) fn projection(self) -> FileSystemPolicyProjection {
+        match self {
+            Self::Compatibility(p) | Self::Policy(p) => p,
         }
     }
 }
@@ -51,6 +72,29 @@ impl FileSystemSandboxPolicy {
         cwd: &Path,
         projection: FileSystemPolicyProjection,
     ) -> io::Result<ResolvedFileSystemPermissions> {
+        // Legacy workspace policies encode discovered gitdirs as optional read entries. A
+        // repository cannot use one of those carveouts to authorize its own host-side helper.
+        let mut policy = std::borrow::Cow::Borrowed(self);
+        let optional_read = |entry: &FileSystemSandboxEntry| {
+            entry.access == FileSystemAccessMode::Read && entry.skips_missing_path()
+        };
+        if projection == FileSystemPolicyProjection::PreSandboxExecutable
+            && self.entries.iter().any(optional_read)
+        {
+            policy
+                .to_mut()
+                .entries
+                .retain(|entry| !optional_read(entry));
+        }
+        policy.resolve_roots(cwd, RootResolution::Policy(projection))
+    }
+
+    fn resolve_roots(
+        &self,
+        cwd: &Path,
+        resolution: RootResolution,
+    ) -> io::Result<ResolvedFileSystemPermissions> {
+        let projection = resolution.projection();
         let mut resolved = ResolvedFileSystemPermissions {
             has_full_disk_read_access: self.has_full_disk_read_access(),
             has_full_disk_write_access: self.has_full_disk_write_access(),
@@ -80,7 +124,8 @@ impl FileSystemSandboxPolicy {
             if !resolved.has_full_disk_write_access
                 && entries.iter().any(|entry| entry.access.can_write())
             {
-                resolved.writable_roots = Self::writable_roots(cwd, &entries, matching, projection);
+                resolved.writable_roots =
+                    self.writable_roots(cwd, &entries, matching, resolution)?;
             }
         }
         // If the matcher couldn't be prepared, withhold grants but keep explicit denials.

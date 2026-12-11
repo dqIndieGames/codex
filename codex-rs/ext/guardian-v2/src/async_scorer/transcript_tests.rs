@@ -1,12 +1,17 @@
 use super::ContextInput;
+use codex_context_fragments::AnnotatedContent;
+use codex_context_fragments::message_from_parts;
 use codex_extension_api::ConversationHistorySnapshot;
 use codex_extension_api::ResponseItem;
 use codex_guardian_context::ContextTarget;
+use codex_guardian_context::MANUAL_APPROVAL_CONTENT_KIND;
 use codex_protocol::AgentPath;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::AudioReference;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::ContentItemMetadata;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ImageReference;
@@ -29,6 +34,14 @@ use super::TranscriptSource;
 // Existing rendering tests exercise the same fresh-conversation preparation and
 // delivery filtering as the classifier, without retaining the snapshot formatter.
 impl super::TranscriptConfig {
+    pub(in crate::async_scorer) fn collect_context(
+        &self,
+        input: ContextInput<'_>,
+    ) -> Result<super::CollectedTranscript, codex_guardian_context::SectionError> {
+        let retained = input.history.retained_context();
+        self.collect_with_retained(input, retained)
+    }
+
     fn build_context(
         &self,
         input: ContextInput<'_>,
@@ -39,20 +52,112 @@ impl super::TranscriptConfig {
     }
 }
 
-struct TestConversationHistory<'a>(&'a [ResponseItem]);
+trait TestHistoryItem: Sync {
+    fn item(&self) -> &ResponseItem;
 
-impl ConversationHistorySnapshot for TestConversationHistory<'_> {
+    fn metadata(&self) -> Option<&codex_history::CodexHarnessMetadata> {
+        None
+    }
+}
+
+impl TestHistoryItem for ResponseItem {
+    fn item(&self) -> &ResponseItem {
+        self
+    }
+}
+
+impl TestHistoryItem for codex_history::ResponseItemEnvelope {
+    fn item(&self) -> &ResponseItem {
+        &self.item
+    }
+
+    fn metadata(&self) -> Option<&codex_history::CodexHarnessMetadata> {
+        self.metadata.as_ref()
+    }
+}
+
+struct TestConversationHistory<'a, T>(&'a [T]);
+
+impl<T: TestHistoryItem> ConversationHistorySnapshot for TestConversationHistory<'_, T> {
     fn history_version(&self) -> u64 {
         0
     }
 
     fn user_message_revision(&self) -> u64 {
-        self.0.iter().filter(|item| item.is_user_message()).count() as u64
+        self.0
+            .iter()
+            .filter(|entry| entry.item().is_user_message())
+            .count() as u64
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
-        Box::new(self.0.iter())
+        Box::new(self.0.iter().map(TestHistoryItem::item))
     }
+
+    fn review_items_with_sources(
+        &self,
+    ) -> Box<dyn Iterator<Item = codex_guardian_context::SectionHistoryItem<'_>> + Send + '_> {
+        Box::new(
+            self.0
+                .iter()
+                .map(|entry| (entry.item(), None, entry.metadata())),
+        )
+    }
+
+    fn audio_transcripts_for<'a>(
+        &'a self,
+        item: &'a ResponseItem,
+        metadata: Option<&'a codex_history::CodexHarnessMetadata>,
+    ) -> Box<dyn Iterator<Item = codex_guardian_context::AudioTranscript<'a>> + Send + 'a> {
+        Box::new(item.file_audio_ids().filter_map(move |file_id| {
+            Some(codex_guardian_context::AudioTranscript::UserInput {
+                turn_id: item.turn_id()?,
+                text: metadata?.file_audio_transcripts.get(file_id)?.as_ref(),
+            })
+        }))
+    }
+}
+
+#[test]
+fn async_transcript_includes_host_audio_transcripts() {
+    let items = [codex_history::ResponseItemEnvelope {
+        item: serde_json::from_value(serde_json::json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_audio", "file_id": "file-audio"}],
+            "internal_chat_message_metadata_passthrough": {"turn_id": "turn-1"},
+        }))
+        .unwrap(),
+        metadata: Some(codex_history::CodexHarnessMetadata {
+            file_audio_transcripts: [(
+                "file-audio".to_owned(),
+                "Never deploy this recording.".into(),
+            )]
+            .into(),
+            ..Default::default()
+        }),
+    }];
+    let history = TestConversationHistory(&items);
+
+    let transcript = TranscriptConfig::default()
+        .build_context(ContextInput {
+            permissions: None,
+            target: ContextTarget::Async,
+            history: &history,
+            root_conversation: &[],
+            root_conversation_candidates: None,
+            trusted_user_answers: &[],
+            planned_action: None,
+            previous_reviews: None,
+            trusted_tool: None,
+            trusted_skill_paths: &[],
+            node_repl_images: None,
+        })
+        .expect("collect transcript")
+        .transcript_entries();
+
+    assert_eq!(transcript.len(), 1);
+    assert!(transcript[0].contains("Never deploy this recording."));
 }
 
 fn assistant_message(text: impl Into<String>, phase: MessagePhase) -> ResponseItem {
@@ -893,17 +998,14 @@ fn transcript_preserves_newest_manual_approval_when_message_budget_overflows() {
             phase: None,
             internal_chat_message_metadata_passthrough: None,
         },
-        ResponseItem::Message {
-            status: None,
-            encrypted_content: None,
-            id: None,
-            role: "developer".to_string(),
-            content: vec![ContentItem::InputText {
-                text: approval_text,
-            }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        },
+        message_from_parts(
+            "developer",
+            vec![AnnotatedContent::text(
+                approval_text,
+                ContentItemKind(MANUAL_APPROVAL_CONTENT_KIND.to_owned()),
+                ContentItemMetadata::harness(),
+            )],
+        ),
     ];
 
     let transcript = TranscriptConfig {

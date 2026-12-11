@@ -268,6 +268,7 @@ pub(crate) async fn run_command(
             Err(error) => (None, String::new(), String::new(), Some(error.to_string())),
         };
         return HandlerRunResult {
+            encrypted_context: Vec::new(),
             structured_content: None,
             context_metadata: codex_protocol::models::ContentItemMetadata::command_hook(),
             started_at,
@@ -280,7 +281,49 @@ pub(crate) async fn run_command(
         };
     }
 
-    let mut command = build_command(&runtime.shell, command_line, &runtime.environment, env);
+    let mut command = match &handler.kind {
+        super::ConfiguredHandlerKind::WindowsGuard { trusted: false, .. } => {
+            return finish_command_run(
+                started_at,
+                started,
+                CommandRunCompletion {
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    error: Some(
+                        "Review and trust the configured PreToolUse guard before running tools"
+                            .to_string(),
+                    ),
+                    outcome: "trust_error",
+                },
+            );
+        }
+        super::ConfiguredHandlerKind::WindowsGuard { argv, .. } => {
+            let Some((program, args)) = argv.split_first().filter(|(program, _)| {
+                let path = Path::new(program);
+                path.is_absolute()
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            }) else {
+                return finish_command_run(
+                    started_at,
+                    started,
+                    CommandRunCompletion {
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        error: Some("windowsGuardArgv requires an absolute .exe path".to_string()),
+                        outcome: "spawn_error",
+                    },
+                );
+            };
+            let mut command = Command::new(program);
+            command.args(args);
+            configure_process(command, &runtime.environment, env)
+        }
+        _ => build_command(&runtime.shell, command_line, &runtime.environment, env),
+    };
     command.current_dir(cwd);
 
     #[cfg(windows)]
@@ -433,6 +476,7 @@ fn finish_command_run(
 ) -> HandlerRunResult {
     Span::current().record("hook.command_outcome", completion.outcome);
     HandlerRunResult {
+        encrypted_context: Vec::new(),
         structured_content: None,
         context_metadata: codex_protocol::models::ContentItemMetadata::command_hook(),
         started_at,
@@ -467,12 +511,56 @@ fn build_command(
     #[cfg(windows)]
     if shell.program.is_empty() || shell.args.iter().any(|arg| arg.eq_ignore_ascii_case("/c")) {
         command.raw_arg(format!(r#""{command_line}""#));
+    } else if shell
+        .args
+        .last()
+        .is_some_and(|arg| arg.eq_ignore_ascii_case("-Command"))
+    {
+        // PowerShell forbids top-level statements after named blocks. Look past
+        // leading comments and declarations, but not into native command arguments.
+        let mut script = command_line.trim_start();
+        while let Some((_, rest)) = if script.starts_with('#') {
+            script.split_once('\n')
+        } else if script.starts_with("<#") {
+            script.split_once("#>")
+        } else {
+            None
+        } {
+            script = rest.trim_start();
+        }
+        let mut words = script
+            .split(|c: char| c.is_whitespace() || matches!(c, '{' | '(' | ')' | ';' | '<' | '>'));
+        let first = words.next().unwrap_or_default();
+        let named_block = |word: &str| {
+            ["begin", "process", "end", "clean", "dynamicparam"]
+                .iter()
+                .any(|name| word.eq_ignore_ascii_case(name))
+        };
+        let declaration = first.eq_ignore_ascii_case("param")
+            || first.eq_ignore_ascii_case("using")
+            || script.starts_with('[');
+        if script.contains('{') && (named_block(first) || (declaration && words.any(named_block))) {
+            command.arg(command_line);
+        } else {
+            // PowerShell -Command reduces native failures to 1. Check $? first so a
+            // successful hook doesn't inherit an earlier command's failure.
+            command.arg(format!(
+                "{command_line}\nif ($?) {{ exit 0 }}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\nexit 1"
+            ));
+        }
     } else {
         command.arg(command_line);
     }
     #[cfg(not(windows))]
     command.arg(command_line);
+    configure_process(command, environment, env)
+}
 
+fn configure_process(
+    mut command: Command,
+    environment: &[(OsString, OsString)],
+    env: &HashMap<String, String>,
+) -> Command {
     #[cfg(unix)]
     command.process_mode(codex_utils_pty::ProcessMode::NewSession);
     #[cfg(windows)]

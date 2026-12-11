@@ -1,6 +1,8 @@
 use anyhow::Result;
 use codex_core::TurnInputRequest;
 use codex_model_provider_info::WireApi;
+use codex_otel::MetricsClient;
+use codex_otel::MetricsConfig;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Settings;
@@ -33,6 +35,26 @@ use wiremock::matchers::path_regex;
 #[path = "websocket_fallback_close.rs"]
 mod close_code;
 
+pub(super) fn fallback_metrics() -> MetricsClient {
+    MetricsClient::new(
+        MetricsConfig::in_memory("test", "test", "1", Default::default()).with_runtime_reader(),
+    )
+    .expect("in-memory metrics")
+}
+
+pub(super) fn assert_fallback_metric(test: &TestCodex, reason: &str, http_status_code: &str) {
+    super::client_websockets::assert_counter(
+        &test
+            .codex
+            .session_telemetry()
+            .snapshot_metrics()
+            .expect("metrics snapshot"),
+        "codex.transport.fallback_to_http",
+        ["from_wire_api", "reason", "http_status_code"],
+        &[(["responses_websocket", reason, http_status_code], 1)],
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_fallback_switches_to_http_after_three_upgrade_required_failures() -> Result<()> {
     skip_if_no_network!(Ok(()));
@@ -45,17 +67,19 @@ async fn websocket_fallback_switches_to_http_after_three_upgrade_required_failur
     )
     .await;
 
-    let mut builder = test_codex().with_config({
-        let base_url = format!("{}/v1", server.uri());
-        move |config| {
-            config.model_provider.base_url = Some(base_url);
-            config.model_provider.wire_api = WireApi::Responses;
-            config.model_provider.supports_websockets = true;
-            // 真值：功能清单 §3.1、§3.4。426 与普通失败相同，第三次后且预算允许时转 HTTP。
-            config.model_provider.stream_max_retries = Some(3);
-            config.model_provider.request_max_retries = Some(0);
-        }
-    });
+    let mut builder = test_codex()
+        .with_thread_extension(fallback_metrics())
+        .with_config({
+            let base_url = format!("{}/v1", server.uri());
+            move |config| {
+                config.model_provider.base_url = Some(base_url);
+                config.model_provider.wire_api = WireApi::Responses;
+                config.model_provider.supports_websockets = true;
+                // local3 清单 3.4：426 连续失败三次且预算允许时才转 HTTP。
+                config.model_provider.stream_max_retries = Some(3);
+                config.model_provider.request_max_retries = Some(0);
+            }
+        });
     let test = builder.build(&server).await?;
 
     test.submit_turn("hello").await?;
@@ -151,6 +175,7 @@ async fn forbidden_responses_obey_local3_explicit_retry_budget(
     }
 
     let test = test_codex()
+        .with_thread_extension(fallback_metrics())
         .with_config(move |config| {
             config.model_provider.supports_websockets = supports_websockets;
             config.model_provider.stream_max_retries = Some(1);
@@ -163,6 +188,9 @@ async fn forbidden_responses_obey_local3_explicit_retry_budget(
     // 两个独立回合共享协议锁，但失败计数各自重新开始；后台预热另计一次 WS。
     test.submit_turn("first").await?;
     test.submit_turn("second").await?;
+    if supports_websockets && code.is_none() {
+        assert_fallback_metric(&test, "unexpected_status", "403");
+    }
     server.verify().await;
     Ok(())
 }

@@ -224,15 +224,17 @@ pub struct TurnStartParams {
     #[experimental("turn/start.responsesapiClientMetadataPatch")]
     #[ts(optional = nullable)]
     pub responsesapi_client_metadata_patch: Option<HashMap<String, String>>,
-    /// Optional client-provided context fragments keyed by an opaque source identifier.
+    /// Client-provided context fragments keyed by an opaque source identifier.
+    /// Omit this field or pass `null` to keep the current set. Pass a map to
+    /// replace the set when the input is delivered, or `{}` to clear it.
+    /// Clearing the set leaves previously recorded messages in the conversation history.
     #[experimental("turn/start.additionalContext")]
     #[ts(optional = nullable)]
     pub additional_context: Option<HashMap<String, AdditionalContextEntry>>,
     /// Optional environments for this turn and subsequent turns.
     ///
     /// Omitted uses the thread sticky environments. Empty disables
-    /// environment access for this turn. Non-empty selects the first
-    /// environment as the current turn environment for this turn.
+    /// environment access for this turn. Only a sole selection is the default.
     #[experimental("turn/start.environments")]
     #[ts(optional = nullable)]
     pub environments: Option<Vec<TurnEnvironmentParams>>,
@@ -346,7 +348,10 @@ pub struct TurnSteerParams {
     #[experimental("turn/steer.responsesapiClientMetadataPatch")]
     #[ts(optional = nullable)]
     pub responsesapi_client_metadata_patch: Option<HashMap<String, String>>,
-    /// Optional client-provided context fragments keyed by an opaque source identifier.
+    /// Client-provided context fragments keyed by an opaque source identifier.
+    /// Omit this field or pass `null` to keep the current set. Pass a map to
+    /// replace the set when the input is delivered, or `{}` to clear it.
+    /// Clearing the set leaves previously recorded messages in the conversation history.
     #[experimental("turn/steer.additionalContext")]
     #[ts(optional = nullable)]
     pub additional_context: Option<HashMap<String, AdditionalContextEntry>>,

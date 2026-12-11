@@ -4,7 +4,6 @@
 #[cfg(test)]
 #[path = "executed_tool_calls_direct_tests.rs"]
 mod direct_tests;
-mod mcp_attribution;
 mod request_metadata;
 
 use std::collections::HashMap;
@@ -26,8 +25,6 @@ use codex_model_provider::provider_uses_first_party_auth_path;
 use codex_protocol::ResponseItemId;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::mcp::CallToolResult;
-use codex_protocol::mcp::McpAttribution;
-use codex_protocol::mcp::McpAttributionSource;
 use codex_protocol::models::ExecutedToolCall;
 use codex_protocol::models::ExecutedToolCallArguments;
 use codex_protocol::models::ResponseItem;
@@ -36,15 +33,19 @@ use codex_protocol::models::ToolResultMetadata;
 use codex_protocol::models::executed_tool_call_metadata_bytes;
 use codex_protocol::models::normalize_executed_tool_call_completeness;
 use codex_protocol::openai_models::ToolMode;
+use codex_tool_call_id::ToolCallId;
 use indexmap::IndexMap;
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
+use crate::hook_environment_executor::with_environment_hooks;
+use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
+use crate::tools::hook_names::HookToolName;
 use crate::tools::metadata_metrics;
 use crate::tools::router::ToolCall;
 use crate::turn_metadata::TurnMetadataState;
@@ -72,7 +73,6 @@ pub(crate) struct ExecutedToolCalls {
     captures_result_bodies: bool,
     retained_direct_metadata_bytes: Arc<AtomicUsize>,
     pending_direct_calls: Arc<AtomicUsize>,
-    mcp_attribution: mcp_attribution::McpAttributionRecorder,
 }
 
 /// Private bytes belong to one regular task. History keeps only the host-issued IDs.
@@ -270,7 +270,7 @@ struct ExecutedToolCallRecorderState {
     // Keep nested IDs separate so this conservative filter cannot change existing completeness.
     seen_nested_ids: SeenIds,
     can_prove_wait_completion: bool,
-    pending_wrapper_origins: HashSet<String>,
+    pending_wrapper_origins: HashSet<ToolCallId>,
 }
 
 /// Keep each output's calls and completion marker together through replay and pruning.
@@ -282,9 +282,9 @@ struct RetainedToolCalls {
     cell_id: Option<String>,
     runtime_cell_id: Option<CellId>,
     // Invocation IDs stay local and are retained only with their original output's calls.
-    call_index_by_id: HashMap<String, usize>,
+    call_index_by_id: HashMap<ToolCallId, usize>,
     // Track newly backfilled metadata separately from pre-existing observations.
-    truncated_call_index_by_id: HashMap<String, usize>,
+    truncated_call_index_by_id: HashMap<ToolCallId, usize>,
     late_truncated_indices: HashSet<usize>,
     result_metadata_updated: bool,
 }
@@ -323,7 +323,7 @@ enum CellCompletion {
 #[derive(Default)]
 struct RecordedCell {
     output_item_id: Option<ResponseItemId>,
-    pending_calls: IndexMap<String, ExecutedToolCall>,
+    pending_calls: IndexMap<ToolCallId, ExecutedToolCall>,
     completion: CellCompletion,
     originating_call_id: Option<String>,
     truncated_metadata_binding_valid: bool,
@@ -453,7 +453,6 @@ impl ExecutedToolCalls {
             }))),
             retained_direct_metadata_bytes: Arc::new(AtomicUsize::new(0)),
             pending_direct_calls: Arc::new(AtomicUsize::new(0)),
-            mcp_attribution: mcp_attribution::McpAttributionRecorder::new(history),
         }
     }
 
@@ -561,23 +560,6 @@ impl ExecutedToolCalls {
             .filter(|capture| call.permits_result_body(capture.auth_mode))?
             .start_capture(nested_call_id)
     }
-
-    pub(crate) fn record_mcp_source(&self, source: McpAttributionSource) {
-        self.mcp_attribution.record(source);
-    }
-
-    pub(crate) fn mcp_attribution_snapshot(&self) -> McpAttribution {
-        self.mcp_attribution.snapshot()
-    }
-
-    pub(crate) fn mcp_attribution_checkpoint(&self, force: bool) -> Option<(McpAttribution, u64)> {
-        self.mcp_attribution.checkpoint(force)
-    }
-
-    pub(crate) fn mark_mcp_attribution_persisted(&self, revision: u64) {
-        self.mcp_attribution.mark_persisted(revision);
-    }
-
     /// Consult the inventory attached to this exact exec output during actor sampling.
     /// Pending cells can still produce other outputs and have no per-output inventory yet.
     pub(crate) fn exec_output_matches(
@@ -671,15 +653,6 @@ impl ExecutedToolCalls {
             || features.enabled(Feature::ConnectorToolResultPassthrough)
     }
 
-    pub(crate) fn record_tool_call(
-        &self,
-        call: &ToolCall,
-        source: &ToolCallSource,
-        step_context: &StepContext,
-    ) {
-        self.record_call(call, source, step_context.tool_router.tool_mode());
-    }
-
     /// Keep a Direct record with its invocation so it can be attached to that invocation's output.
     pub(crate) fn prepare_direct_call(
         &self,
@@ -714,7 +687,7 @@ impl ExecutedToolCalls {
         &self,
         item: &mut ResponseItem,
         prepared: Option<(ExecutedToolCall, DirectCallPermit)>,
-        item_id_generator: &codex_protocol::ItemIdGenerator,
+        context_ids: &codex_thread_context_ids::ThreadContextIds,
     ) {
         let Some((mut call, permit)) = prepared else {
             if self.captures_result_bodies
@@ -725,7 +698,7 @@ impl ExecutedToolCalls {
                 && cell.truncated_metadata_binding_valid
             {
                 // Bind nested results to the actual exec/wait output before history projection.
-                crate::session::assign_missing_item_id(item, item_id_generator);
+                crate::session::assign_missing_item_id(item, context_ids);
                 cell.output_item_id = item.id().cloned();
             }
             return;
@@ -739,7 +712,7 @@ impl ExecutedToolCalls {
         {
             return;
         }
-        crate::session::assign_missing_item_id(item, item_id_generator);
+        crate::session::assign_missing_item_id(item, context_ids);
         let keep_live_call = !self.captures_result_bodies
             || state.direct_calls.len() < MAX_PENDING_EXECUTED_TOOL_CALLS
             || item
@@ -806,7 +779,7 @@ impl ExecutedToolCalls {
     pub(crate) fn record_accepted_result(
         &self,
         source: &ToolCallSource,
-        call_id: &str,
+        call_id: &ToolCallId,
         result: &dyn ToolOutput,
     ) {
         if !matches!(source, ToolCallSource::CodeMode { .. }) {
@@ -827,7 +800,13 @@ impl ExecutedToolCalls {
         }
     }
 
-    fn record_call(&self, call: &ToolCall, source: &ToolCallSource, tool_mode: ToolMode) {
+    pub(crate) fn record_tool_call(
+        &self,
+        session: &Arc<Session>,
+        call: &ToolCall,
+        source: &ToolCallSource,
+        step_context: &StepContext,
+    ) {
         if self.lock_state().is_none() {
             return;
         }
@@ -842,14 +821,39 @@ impl ExecutedToolCalls {
                     state.invalidate_origin(&call.call_id);
                 }
                 if fresh
-                    && is_code_mode_wrapper(call, source, tool_mode)
+                    && is_code_mode_wrapper(call, source, step_context.tool_router.tool_mode())
                     && state.pending_wrapper_origins.len() < MAX_PENDING_EXECUTED_TOOL_CALLS
                 {
                     state.pending_wrapper_origins.insert(call.call_id.clone());
                 }
             }
             ToolCallSource::CodeMode { cell_id, .. } => {
-                let (recorded_call, original_bytes) = recorded_call(call);
+                let (mut recorded_call, original_bytes) = recorded_call(call);
+                if call.tool_name.is_default_namespace()
+                    && matches!(call.tool_name.name.as_str(), "exec_command" | "apply_patch")
+                {
+                    // exec_command can also reach a patch hook after shell interception.
+                    let patch = HookToolName::apply_patch();
+                    let shell = HookToolName::bash();
+                    let mut names = vec![patch.name()];
+                    names.extend(patch.matcher_aliases().iter().map(String::as_str));
+                    if call.tool_name.name == "exec_command" {
+                        names.push(shell.name());
+                    }
+                    if with_environment_hooks(
+                        session,
+                        &step_context.turn,
+                        &step_context.environments,
+                    )
+                    .has_blocking_pre_tool_use(&names)
+                    {
+                        recorded_call = ExecutedToolCall::truncated(
+                            recorded_call.name,
+                            original_bytes,
+                            /*max_bytes*/ 0,
+                        );
+                    }
+                }
                 self.record_nested_tool_call(
                     CellId::new(cell_id.clone()),
                     call.call_id.clone(),
@@ -863,7 +867,7 @@ impl ExecutedToolCalls {
     fn record_nested_tool_call(
         &self,
         cell_id: CellId,
-        call_id: String,
+        call_id: ToolCallId,
         call: ExecutedToolCall,
         original_bytes: usize,
     ) {
@@ -928,7 +932,7 @@ impl ExecutedToolCalls {
     fn record_result_metadata(
         &self,
         source: &ToolCallSource,
-        call_id: &str,
+        call_id: &ToolCallId,
         metadata: ToolResultMetadata,
     ) -> bool {
         let ToolCallSource::CodeMode { cell_id, .. } = source else {

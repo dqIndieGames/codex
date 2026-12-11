@@ -30,13 +30,16 @@ pub struct PreToolUseRequest {
     /// Local tool cwd for hook stdin. Remote commands leave this unset to retain
     /// the host cwd. The hook process still runs in `cwd`.
     pub tool_cwd: Option<PathUri>,
+    pub tool_target_is_remote: Option<bool>,
     pub transcript_path: Option<PathBuf>,
     pub model: String,
     pub permission_mode: String,
     pub tool_name: String,
     pub matcher_aliases: Vec<String>,
     pub tool_use_id: String,
+    pub parent_tool_use_id: Option<String>,
     pub tool_input: Value,
+    pub review_only: bool,
 }
 
 #[derive(Debug)]
@@ -56,33 +59,39 @@ struct PreToolUseHandlerData {
     updated_input: Option<Value>,
 }
 
+fn select_handlers<'a>(
+    handlers: &'a [ConfiguredHandler],
+    request: &PreToolUseRequest,
+) -> Vec<&'a ConfiguredHandler> {
+    let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
+    dispatcher::matching_handlers(handlers, HookEventName::PreToolUse, &matcher_inputs)
+        .filter(|handler| !request.review_only || handler.can_apply_control_effects())
+        .collect()
+}
+
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
     request: &PreToolUseRequest,
 ) -> Vec<HookRunSummary> {
-    let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
-    dispatcher::select_handlers_for_matcher_inputs(
-        handlers,
-        HookEventName::PreToolUse,
-        &matcher_inputs,
-    )
-    .into_iter()
-    .map(|handler| {
-        common::hook_run_for_tool_use(dispatcher::running_summary(&handler), &request.tool_use_id)
-    })
-    .collect()
+    select_handlers(handlers, request)
+        .into_iter()
+        .map(|handler| {
+            common::hook_run_for_tool_use(
+                dispatcher::running_summary(handler),
+                &request.tool_use_id,
+            )
+        })
+        .collect()
 }
 
 pub(crate) async fn run(
     engine: &ClaudeHooksEngine,
     request: PreToolUseRequest,
 ) -> PreToolUseOutcome {
-    let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
-    let matched = dispatcher::select_handlers_for_matcher_inputs(
-        &engine.handlers,
-        HookEventName::PreToolUse,
-        &matcher_inputs,
-    );
+    let matched: Vec<_> = select_handlers(&engine.handlers, &request)
+        .into_iter()
+        .cloned()
+        .collect();
     if matched.is_empty() {
         return PreToolUseOutcome {
             hook_events: Vec::new(),
@@ -96,13 +105,26 @@ pub(crate) async fn run(
     let input = match command_input(&request) {
         Ok(input) => input,
         Err(error) => {
+            let guard_selected = matched.iter().any(|h| {
+                matches!(
+                    h.kind,
+                    crate::engine::ConfiguredHandlerKind::WindowsGuard { .. }
+                )
+            });
             let hook_events = common::serialization_failure_hook_events_for_tool_use(
                 matched,
                 Some(request.turn_id.clone()),
                 format!("failed to serialize pre tool use hook input: {error}"),
                 &request.tool_use_id,
             );
-            return serialization_failure_outcome(hook_events);
+            let mut outcome = serialization_failure_outcome(hook_events);
+            if guard_selected {
+                outcome.should_block = true;
+                outcome.block_reason = Some(format!(
+                    "PreToolUse guard input could not be serialized: {error}"
+                ));
+            }
+            return outcome;
         }
     };
 
@@ -187,13 +209,68 @@ fn command_input(request: &PreToolUseRequest) -> Result<Value, serde_json::Error
         agent_type: subagent.agent_type,
         transcript_path: crate::schema::NullableString::from_path(request.transcript_path.clone()),
         cwd: common::command_input_cwd(request.cwd.as_ref(), request.tool_cwd.as_ref()),
+        tool_target_is_remote: request.tool_target_is_remote,
         hook_event_name: "PreToolUse".to_string(),
         model: request.model.clone(),
         permission_mode: request.permission_mode.clone(),
         tool_name: request.tool_name.clone(),
         tool_input: request.tool_input.clone(),
         tool_use_id: request.tool_use_id.clone(),
+        parent_tool_use_id: request.parent_tool_use_id.clone(),
+        workspace_cwd: request
+            .parent_tool_use_id
+            .as_ref()
+            .map(|_| request.cwd.display().to_string()),
+        review_only: request.review_only,
     })
+}
+
+/// A direct guard must explicitly acknowledge this event. Empty stdout, a wrong event,
+/// an ambiguous decision, an execution failure or an invalid reply blocks the tool.
+fn guard_block_reason(result: &HandlerRunResult) -> Option<String> {
+    use crate::schema::{
+        HookEventNameWire, PreToolUseHookSpecificOutputWire, PreToolUsePermissionDecisionWire,
+    };
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Reply {
+        hook_specific_output: PreToolUseHookSpecificOutputWire,
+    }
+
+    if let Some(error) = &result.error {
+        return Some(format!("PreToolUse guard failed: {error}"));
+    }
+    if result.exit_code != Some(0) {
+        return Some(format!(
+            "PreToolUse guard exited with status {:?}",
+            result.exit_code
+        ));
+    }
+    if let Ok(Reply {
+        hook_specific_output: reply,
+    }) = serde_json::from_str(&result.stdout)
+        && reply.hook_event_name == HookEventNameWire::PreToolUse
+        && reply.updated_input.is_none()
+        && reply.additional_context.is_none()
+    {
+        match reply.permission_decision {
+            Some(PreToolUsePermissionDecisionWire::Allow)
+                if reply.permission_decision_reason.is_none() =>
+            {
+                return None;
+            }
+            Some(PreToolUsePermissionDecisionWire::Deny) => {
+                return Some(
+                    reply
+                        .permission_decision_reason
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "PreToolUse guard denied the tool".to_string()),
+                );
+            }
+            _ => {}
+        }
+    }
+    Some("PreToolUse guard did not return a valid decision".to_string())
 }
 
 fn parse_completed(
@@ -208,15 +285,30 @@ fn parse_completed(
     let mut additional_contexts_for_model = Vec::new();
     let mut updated_input = None;
 
-    match run_result.error.as_deref() {
-        Some(error) => {
+    let direct_guard = matches!(
+        handler.kind,
+        crate::engine::ConfiguredHandlerKind::WindowsGuard { .. }
+    );
+    match (direct_guard, run_result.error.as_deref()) {
+        (true, _) => {
+            block_reason = guard_block_reason(&run_result);
+            if let Some(reason) = &block_reason {
+                status = HookRunStatus::Blocked;
+                should_block = true;
+                entries.push(HookOutputEntry {
+                    kind: HookOutputEntryKind::Feedback,
+                    text: reason.clone(),
+                });
+            }
+        }
+        (false, Some(error)) => {
             status = HookRunStatus::Failed;
             entries.push(HookOutputEntry {
                 kind: HookOutputEntryKind::Error,
                 text: error.to_string(),
             });
         }
-        None => match run_result.exit_code {
+        (false, None) => match run_result.exit_code {
             Some(0) => {
                 let trimmed_stdout = run_result.stdout.trim();
                 if trimmed_stdout.is_empty() {
@@ -299,6 +391,11 @@ fn parse_completed(
         },
     }
 
+    if let Some(reason) = common::apply_failure_policy(handler, &mut status, &mut entries) {
+        should_block = true;
+        block_reason = Some(reason);
+    }
+
     let completed = HookCompletedEvent {
         turn_id,
         run: dispatcher::completed_summary(handler, &run_result, status, entries),
@@ -317,10 +414,11 @@ fn parse_completed(
 }
 
 fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> PreToolUseOutcome {
+    let block_reason = common::failure_block_reason(&hook_events);
     PreToolUseOutcome {
         hook_events,
-        should_block: false,
-        block_reason: None,
+        should_block: block_reason.is_some(),
+        block_reason,
         additional_contexts: Vec::new(),
         updated_input: None,
     }
@@ -349,6 +447,43 @@ mod tests {
     use crate::output_spill::AdditionalContextLimit;
 
     #[test]
+    fn windows_guard_requires_an_explicit_decision_and_blocks_execution_errors() {
+        let mut guard = handler();
+        guard.kind = crate::engine::ConfiguredHandlerKind::WindowsGuard {
+            argv: vec![],
+            env: Default::default(),
+            trusted: true,
+        };
+        let allow =
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#;
+        let deny = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"hold"}}"#;
+        for (exit, output, blocked) in [
+            (Some(0), allow, false),
+            (Some(0), deny, true),
+            (Some(0), "", true),
+            (Some(0), "bad JSON", true),
+            (Some(0), "{}", true),
+            (
+                Some(0),
+                r#"{"hookSpecificOutput":{"hookEventName":"Stop","permissionDecision":"allow"}}"#,
+                true,
+            ),
+            (Some(1), allow, true),
+            (None, allow, true),
+        ] {
+            assert_eq!(
+                parse_completed(&guard, run_result(exit, output, ""), None)
+                    .data
+                    .should_block,
+                blocked
+            );
+        }
+        let mut failed = run_result(Some(0), allow, "");
+        failed.error = Some("hook timed out".to_string());
+        assert!(parse_completed(&guard, failed, None).data.should_block);
+    }
+
+    #[test]
     fn command_input_uses_request_tool_name() {
         let mut request = request_for_tool_use("call-apply-patch");
         request.tool_name = "apply_patch".to_string();
@@ -356,6 +491,20 @@ mod tests {
         let input = command_input(&request).expect("serialize command input");
 
         assert_eq!(input["tool_name"], "apply_patch");
+    }
+
+    #[test]
+    fn command_input_marks_recorded_reviews_and_omits_live_marker() {
+        let mut request = request_for_tool_use("call-review");
+        let mut expected = command_input(&request).expect("serialize live command input");
+        assert_eq!(expected.get("review_only"), None);
+
+        request.review_only = true;
+        expected["review_only"] = serde_json::json!(true);
+        assert_eq!(
+            command_input(&request).expect("serialize review command input"),
+            expected,
+        );
     }
 
     #[test]
@@ -786,6 +935,25 @@ mod tests {
 
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].run.id, runs[0].id);
+
+        let mut handler = handler();
+        handler.on_failure = codex_config::HookFailurePolicy::Block;
+        let completed = common::serialization_failure_hook_events_for_tool_use(
+            vec![handler],
+            Some(request.turn_id.clone()),
+            "serialize failed".into(),
+            &request.tool_use_id,
+        );
+        let outcome = super::serialization_failure_outcome(completed);
+        assert!(outcome.should_block);
+        assert_eq!(
+            outcome.block_reason,
+            Some(
+                "PreToolUse hook failed. This hook is configured to block continuation on failure."
+                    .to_string()
+            )
+        );
+        assert_eq!(outcome.hook_events[0].run.status, HookRunStatus::Blocked);
     }
 
     fn handler() -> ConfiguredHandler {
@@ -800,6 +968,7 @@ mod tests {
             matcher: Some(crate::engine::HookMatcher::new("^Bash$").expect("valid matcher")),
             timeout_sec: 5,
             status_message: None,
+            on_failure: Default::default(),
             additional_context_limit: Default::default(),
             source_path: test_path_buf("/tmp/hooks.json").abs().into(),
             source: codex_protocol::protocol::HookSource::User,
@@ -814,6 +983,7 @@ mod tests {
 
     fn run_result(exit_code: Option<i32>, stdout: &str, stderr: &str) -> HandlerRunResult {
         HandlerRunResult {
+            encrypted_context: Vec::new(),
             structured_content: None,
             context_metadata: codex_protocol::models::ContentItemMetadata::harness(),
             started_at: 1,
@@ -833,13 +1003,16 @@ mod tests {
             subagent: None,
             cwd: test_path_buf("/tmp").abs(),
             tool_cwd: None,
+            tool_target_is_remote: None,
             transcript_path: None,
             model: "gpt-test".to_string(),
             permission_mode: "default".to_string(),
             tool_name: "Bash".to_string(),
             matcher_aliases: Vec::new(),
             tool_use_id: tool_use_id.to_string(),
+            parent_tool_use_id: None,
             tool_input: serde_json::json!({ "command": "echo hello" }),
+            review_only: false,
         }
     }
 }

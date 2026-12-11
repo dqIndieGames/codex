@@ -13,6 +13,7 @@ use crate::compact_remote_v2::retained_client_items;
 use crate::context::BaseInstructionsFragment;
 use crate::context::CompactionSummary;
 use crate::context::ContextualUserFragment;
+use crate::context::world_state::ActiveInputContext;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSnapshot;
 use crate::context::world_state::split_prefix_updates;
@@ -48,7 +49,6 @@ use codex_context_fragments::set_annotated_content;
 use codex_context_fragments::truncate_annotated_text;
 use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
-use codex_http_client::RetryAfter;
 use codex_protocol::ResponseItemId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
@@ -307,29 +307,40 @@ async fn run_compact_task_inner_impl(
         fallback_instructions.text.clear();
     }
 
-    let max_retries = turn_context
-        .provider
-        .info()
-        .stream_retry_budget()
-        .unwrap_or(u64::MAX);
+let max_retries = turn_context
+    .provider
+.info()
+.stream_retry_budget()
+.unwrap_or(u64::MAX);
     let mut retry_state = ResponsesStreamRetryState::default();
-    let mut client_session = sess.services.model_client.new_session();
-    crate::session::turn::install_request_retry_notifier(
-        &mut client_session,
-        &sess,
-        &turn_context,
+let mut client_session = sess.services.model_client.new_session();
+crate::session::turn::install_request_retry_notifier(
+    &mut client_session,
+&sess,
+&turn_context,
     );
+
+    let mut audio_retries = 0;
+let budget_audio =
+    crate::compact_audio::applies(&turn_context, &turn_context.model_info().input_modalities);
     // Reuse one client session so turn-scoped state (sticky routing and websocket incremental
     // request tracking) survives retries within this compact turn.
     let compaction_response = loop {
         // Clone is required because of the loop
         let mut turn_input = history
             .clone()
-            .for_prompt(
+            .for_prompt_annotated(
                 &turn_context.model_info().input_modalities,
                 sess.services.image_store.as_ref(),
             )
             .await;
+        if budget_audio {
+            crate::compact_audio::trim_request(&mut turn_input, &history.file_audio_durations);
+        }
+        let (mut turn_input, mut metadata): (Vec<_>, Vec<_>) = turn_input
+            .into_iter()
+            .map(|entry| (entry.item, entry.metadata))
+            .unzip();
         sess.services
             .executed_tool_calls
             .attach_to_compaction_prompt(&mut turn_input);
@@ -355,16 +366,33 @@ async fn run_compact_task_inner_impl(
         let responses_metadata = sess
             .compaction_responses_metadata(&step_context, compaction_metadata)
             .await;
-        let attempt_result = drain_to_completed(
-            &mut request,
-            &sess,
-            &step_context,
-            &mut client_session,
-            &responses_metadata,
-            &Arc::new(prompt),
-            compaction_metadata.phase(),
-        )
-        .await;
+        let mut prompt = Arc::new(prompt);
+        let attempt_result = loop {
+            let result = drain_to_completed(
+                &mut request,
+                &sess,
+                &step_context,
+                &mut client_session,
+                &responses_metadata,
+                &prompt,
+                compaction_metadata.phase(),
+            )
+            .await;
+            if budget_audio
+                && let Err(error) = &result
+                && crate::compact_audio::retry_compaction(
+                    error.details(),
+                    &mut audio_retries,
+                    turn_context.history_sequence_at_start,
+                    &mut Arc::make_mut(&mut prompt).input,
+                    &mut metadata,
+                )
+            {
+                client_session.discard_websocket_continuation("audio_retry");
+                continue;
+            }
+            break result;
+        };
 
         match attempt_result {
             Ok(response) => {
@@ -392,35 +420,28 @@ async fn run_compact_task_inner_impl(
                 if turn_input_len > 1 && retry_state.retries < max_retries {
                     retry_state.retries += 1;
                     history.remove_first_item();
+
                     continue;
                 }
                 sess.set_total_tokens_full(turn_context.as_ref()).await;
                 return Err(e);
             }
             Err(e) => {
-                if let Some(record) = retry_state.prepare_compaction_retry(
-                    max_retries, &e, &sess, &turn_context,
+if let Some(record) = retry_state.prepare_compaction_retry(
+    max_retries, &e, &sess, &turn_context,
                 ).await {
-                    history.with_raw_items_mut(|items| crate::image_ladder_v2::apply_record(items, &record))?;
+    history.with_raw_items_mut(|items| crate::image_ladder_v2::apply_record(items, &record))?;
                 }
-                if let Err(e) = handle_response_stream_error(
-                    &mut retry_state,
-                    max_retries,
-                    e,
-                    &mut client_session,
-                    &sess,
-                    turn_context.as_ref(),
-                    ResponsesStreamRequest::LocalCompaction,
+handle_response_stream_error(
+    &mut retry_state,
+e,
+&mut client_session,
+&sess,
+&step_context,
+ResponsesStreamRequest::LocalCompaction(compaction_metadata.phase()),
                 )
-                .await
-                {
-                    sess.track_turn_codex_error(turn_context.as_ref(), &e);
-                    if !matches!(compaction_metadata.phase(), CompactionPhase::PreTurn) {
-                        let event = EventMsg::Error(e.to_error_event(/*message_prefix*/ None));
-                        sess.send_event(&turn_context, event).await;
-                    }
-                    return Err(e);
-                }
+                .or_cancel(&step_context.turn_cancellation)
+.await??;
             }
         }
     };
@@ -461,6 +482,7 @@ async fn run_compact_task_inner_impl(
                 .and_then(|metadata| metadata.history_sequence)
         });
         new_history = crate::compact_remote_v2::truncate_retained_messages_for_remote_compaction(
+            &ActiveInputContext::from_history(&history_snapshot),
             new_history,
             COMPACT_USER_MESSAGE_MAX_TOKENS,
             &history.file_audio_durations,
@@ -762,6 +784,7 @@ pub(crate) fn build_compacted_history(
     summary_text: &str,
 ) -> Vec<ResponseItemEnvelope> {
     build_compacted_history_with_limit(
+        &ActiveInputContext::from_history(history),
         history.annotated_items(),
         summary_text,
         COMPACT_USER_MESSAGE_MAX_TOKENS,
@@ -770,6 +793,7 @@ pub(crate) fn build_compacted_history(
 }
 
 fn build_compacted_history_with_limit(
+    active: &ActiveInputContext<'_>,
     items: &[ResponseItemEnvelope],
     summary_text: &str,
     max_tokens: usize,
@@ -781,6 +805,7 @@ fn build_compacted_history_with_limit(
         items,
         audio_durations,
         ResponseItemEnvelope::is_always_retained,
+        /*window_features*/ None,
     );
     if max_tokens > 0 {
         let mut remaining = max_tokens;
@@ -798,11 +823,15 @@ fn build_compacted_history_with_limit(
             else {
                 continue;
             };
+            // A user already selected by retained_client_items is explicitly pinned.
             if selected.contains_key(&position) {
-                remaining = remaining.saturating_sub(tokens);
                 continue;
             }
             let mut harness_metadata = message.harness_metadata.cloned();
+            if let Some(metadata) = &mut harness_metadata {
+                metadata.file_audio_transcripts.clear();
+                metadata.inline_audio_transcripts.clear();
+            }
             let preserve_content = tokens <= remaining
                 && content
                     .iter()
@@ -869,6 +898,7 @@ fn build_compacted_history_with_limit(
             remaining = remaining.saturating_sub(tokens);
         }
     }
+    active.retain(items, &mut selected);
     let mut history: Vec<_> = selected.into_values().collect();
 
     let summary_text = if summary_text.is_empty() {
@@ -958,6 +988,7 @@ async fn drain_to_completed(
                 }
                 sess.record_observed_response_completed(
                     turn_context,
+                    /*sampling_settings*/ None,
                     &response_id,
                     token_usage.as_ref(),
                     usage_metadata.as_ref(),
@@ -982,7 +1013,7 @@ async fn drain_to_completed(
                 if let CodexErrorDetails::ResponseIncomplete(incomplete) = e.details() {
                     sess.record_incomplete_response_usage(
                         turn_context,
-                        &turn_context.initial_settings,
+                        /*sampling_settings*/ None,
                         incomplete,
                         hook_output,
                     )

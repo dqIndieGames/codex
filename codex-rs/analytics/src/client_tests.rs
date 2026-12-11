@@ -115,6 +115,8 @@ use tokio::sync::mpsc::error::TryRecvError;
 
 #[path = "client_product_tests.rs"]
 mod product_tests;
+#[path = "client_transport_tests.rs"]
+mod transport_tests;
 
 #[cfg(debug_assertions)]
 impl AnalyticsEventsClient {
@@ -124,6 +126,7 @@ impl AnalyticsEventsClient {
                 auth_manager,
                 AnalyticsEventsDestination::CaptureFile { path },
                 /*runtime_auth*/ None,
+                /*event_transport*/ None,
             )),
         }
     }
@@ -265,6 +268,7 @@ fn sample_plugin_used_track_event(thread_id: &str, plugin_id: Option<&str>) -> T
         event_params: CodexPluginUsedMetadata {
             turn_trigger: None,
             plugin: CodexPluginMetadata {
+                install_telemetry: Default::default(),
                 plugin_id: plugin_id.map(str::to_string),
                 remote_plugin_id: None,
                 plugin_name: Some("sample".to_string()),
@@ -536,6 +540,7 @@ async fn api_key_auth_sends_only_plugin_events_to_codex_backend() {
         ],
         &ThreadProducts::default(),
         /*runtime_auth*/ None,
+        /*event_transport*/ None,
     )
     .await;
 
@@ -766,6 +771,7 @@ fn sample_turn_start_response() -> ClientResponsePayload {
     ClientResponsePayload::TurnStart(TurnStartResponse {
         turn: Turn {
             id: "turn-1".to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             items_view: codex_app_server_protocol::TurnItemsView::Full,
             items: Vec::new(),
@@ -1268,6 +1274,7 @@ async fn account_switch_between_batches_does_not_send_old_credentials() {
         events,
         &ThreadProducts::default(),
         /*runtime_auth*/ None,
+        /*event_transport*/ None,
     )
     .await;
     server.abort();
