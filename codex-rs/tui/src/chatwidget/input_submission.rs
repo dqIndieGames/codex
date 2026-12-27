@@ -113,7 +113,7 @@ impl ChatWidget {
         let stage = if status.waiting { "1 秒后重试" }
             else if status.retries == 0 { "首次查询工作区" } else { "正在重试工作区查询" };
         self.bottom_pane.set_task_running(true);
-        self.set_status("消息尚未发送", Some(format!(
+        self.set_status("消息尚未发送".to_owned(), Some(format!(
             "{stage} · 已重试 {} 次 · 已等待 {elapsed} 秒 · 恢复后自动发送 · Esc 取消",
             status.retries
         )), StatusDetailsCapitalization::Preserve, 3);
