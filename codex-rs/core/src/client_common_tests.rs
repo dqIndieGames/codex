@@ -289,7 +289,7 @@ fn request_high_image_budget_survives_history_preparation(use_lite: bool) {
     let mut prompt = prompt_with_image_outputs(Some(ImageDetail::High));
     let ResponseItem::Message { content, .. } = &mut prompt.input[0] else { panic!("message") };
     let ContentItem::InputImage { image, .. } = &mut content[1] else { panic!("image") };
-    *image = ImageReference::Inline { image_url: url };
+    *image = ImageReference::Inline { image_url: Arc::from(url) };
     let history = prompt.input.clone();
     let mut model = model_info_from_slug("gpt-5.5");
     model.use_responses_lite = use_lite;

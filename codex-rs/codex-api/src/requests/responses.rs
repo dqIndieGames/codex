@@ -34,7 +34,7 @@ pub(crate) fn record_image_request_size(items: &[ResponseItem], json_bytes: usiz
     let mut count = |image: &ImageReference| match image {
         ImageReference::Inline { image_url } => {
             image_url_bytes += image_url.len();
-            if image_url == "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg==" { placeholder_images += 1; }
+            if image_url.as_ref() == "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg==" { placeholder_images += 1; }
             else { real_images += 1; }
         }
         ImageReference::File { .. } => { real_images += 1; file_references += 1; }

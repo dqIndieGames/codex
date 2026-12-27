@@ -23,6 +23,7 @@ use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ImageReference;
 use codex_protocol::models::ResponseItem;
+use std::sync::Arc;
 
 const LEGACY_BROKEN_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
 const TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg==";
@@ -98,10 +99,10 @@ pub(crate) fn apply_image_ladder_tier(items: &mut [ResponseItem], tier: u8) -> u
 /// images or the original rollout file. Existing image slots and detail stay intact.
 pub(crate) fn repair_legacy_placeholders(items: &mut [ResponseItem]) {
     let legacy = format!("data:image/png;base64,{LEGACY_BROKEN_PNG_BASE64}");
-    let replacement = tiny_png_data_url();
+    let replacement: Arc<str> = Arc::from(tiny_png_data_url());
     for slot in collect_slots(items) {
         if let Some((ImageReference::Inline { image_url }, _)) = image_parts_mut(items, slot)
-            && *image_url == legacy {
+            && image_url.as_ref() == legacy.as_str() {
             *image_url = replacement.clone();
         }
     }
@@ -112,7 +113,7 @@ pub(crate) fn tiny_png_data_url() -> String {
 }
 
 pub(crate) fn is_placeholder_image(image: &ImageReference) -> bool {
-    matches!(image, ImageReference::Inline { image_url } if image_url == &tiny_png_data_url())
+    matches!(image, ImageReference::Inline { image_url } if image_url.as_ref() == tiny_png_data_url().as_str())
 }
 
 pub(crate) fn collect_slots(items: &[ResponseItem]) -> Vec<ImageSlot> {
@@ -216,7 +217,7 @@ fn placeholder_except_last(items: &mut [ResponseItem], keep_last: usize) -> usiz
         return 0;
     }
     let cut = slots.len() - keep_last;
-    let placeholder = tiny_png_data_url();
+    let placeholder: Arc<str> = Arc::from(tiny_png_data_url());
     let mut changed = 0;
     for slot in slots.into_iter().take(cut) {
         let Some((image, detail)) = image_parts_mut(items, slot) else {
@@ -241,14 +242,14 @@ mod tests {
 
     fn original_image(url: &str) -> ContentItem {
         ContentItem::InputImage {
-            image: ImageReference::Inline { image_url: url.to_string() },
+            image: ImageReference::Inline { image_url: Arc::from(url) },
             detail: Some(ImageDetail::Original),
         }
     }
 
     fn high_image(url: &str) -> ContentItem {
         ContentItem::InputImage {
-            image: ImageReference::Inline { image_url: url.to_string() },
+            image: ImageReference::Inline { image_url: Arc::from(url) },
             detail: Some(ImageDetail::High),
         }
     }
@@ -289,7 +290,7 @@ mod tests {
                 let item = &items[slot.item_idx];
                 match item {
                     ResponseItem::Message { content, .. } => match &content[slot.content_idx] {
-                        ContentItem::InputImage { image: ImageReference::Inline { image_url }, .. } => image_url.clone(),
+                        ContentItem::InputImage { image: ImageReference::Inline { image_url }, .. } => image_url.to_string(),
                         _ => String::new(),
                     },
                     ResponseItem::FunctionCallOutput { output, .. }
@@ -297,7 +298,7 @@ mod tests {
                         .content_items()
                         .and_then(|content| match &content[slot.content_idx] {
                             FunctionCallOutputContentItem::InputImage { image: ImageReference::Inline { image_url }, .. } => {
-                                Some(image_url.clone())
+                                Some(image_url.to_string())
                             }
                             _ => None,
                         })
@@ -411,7 +412,7 @@ mod tests {
             output: FunctionCallOutputPayload {
                 body: FunctionCallOutputBody::ContentItems(vec![
                     FunctionCallOutputContentItem::InputImage {
-                        image: ImageReference::Inline { image_url: "tool-a".to_string() },
+                        image: ImageReference::Inline { image_url: Arc::from("tool-a") },
                         detail: Some(ImageDetail::Original),
                     },
                 ]),
@@ -431,7 +432,7 @@ mod tests {
             output: FunctionCallOutputPayload {
                 body: FunctionCallOutputBody::ContentItems(vec![
                     FunctionCallOutputContentItem::InputImage {
-                        image: ImageReference::Inline { image_url: "tool-b".to_string() },
+                        image: ImageReference::Inline { image_url: Arc::from("tool-b") },
                         detail: Some(ImageDetail::Original),
                     },
                 ]),

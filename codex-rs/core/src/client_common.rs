@@ -150,7 +150,7 @@ fn prepare_image_detail(
             crate::image_preparation::ImagePreparationMode::default(),
         )
     {
-        *image_url = prepared.into_data_url();
+        *image_url = Arc::from(prepared.into_data_url());
     }
     normalize_image_detail(detail, model_info);
 }

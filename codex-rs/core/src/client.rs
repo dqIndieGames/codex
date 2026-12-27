@@ -1023,8 +1023,7 @@ provider_runtime_changed: tokio::sync::watch::channel(0).0,
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Copy the provider capability and fallback separately so a child can recover at
-    /// the original deadline without changing the parent's transport.
+    /// Child sessions inherit the provider capability and the current session's HTTP lock.
     pub(crate) fn inherit_websocket_settings(
         &self,
         provider: &mut ModelProviderInfo,
@@ -1036,8 +1035,8 @@ provider_runtime_changed: tokio::sync::watch::channel(0).0,
         }
     }
 
-pub(crate) fn force_http_fallback(&self, _telemetry: &SessionTelemetry, _model: &ModelInfo) -> bool {
-    self.activate_responses_http_fallback()
+    pub(crate) fn force_http_fallback(&self, _telemetry: &SessionTelemetry, _model: &ModelInfo) -> bool {
+        self.activate_responses_http_fallback()
     }
 
     async fn realtime_client_setup(
@@ -1486,8 +1485,8 @@ pub(crate) fn force_http_fallback(&self, _telemetry: &SessionTelemetry, _model: 
                 }
             });
         }
-let is_openai = self.current_provider().info().is_openai();
-let request_ids = self.state.context_ids.request_ids(self.state.thread_id);
+        let is_openai = self.current_provider().info().is_openai();
+        let request_ids = self.state.context_ids.request_ids(self.state.thread_id);
         let mut prefix = Vec::new();
         let replay_tool = responses_metadata.guardian_replay_tool.as_deref();
         if replay_tool.is_some() && !is_openai {
@@ -1580,11 +1579,11 @@ let request_ids = self.state.context_ids.request_ids(self.state.thread_id);
             &prompt.output_schema,
             prompt.output_schema_strict,
         );
-let service_tier = model_info
-    .service_tier_for_request(service_tier)
-.filter(|tier| {
-provider_allows_service_tier(self.current_provider().info(), model_info, tier)
-    });
+        let service_tier = model_info
+            .service_tier_for_request(service_tier)
+            .filter(|tier| {
+                provider_allows_service_tier(self.current_provider().info(), model_info, tier)
+            });
         if !include_internal {
             let captures_result_bodies = self.captures_result_bodies();
             for item in &mut input {
@@ -2272,7 +2271,7 @@ impl ModelClientSession {
         Ok(false)
     }
 
-    /// Returns no connection if fallback invalidated this session or the upgrade was rejected with 426.
+    /// Returns no connection after the generation changes. Handshake failures go to retry.
     #[instrument(
         name = "model_client.websocket_connection",
         level = "info",
@@ -2344,8 +2343,7 @@ impl ModelClientSession {
                 .client
                 .build_websocket_headers(responses_metadata)
                 .await;
-            // Provider setup and attestation can outlast a cooldown. Only start an
-            // upgrade for the active generation. An in-flight 426 still applies.
+            // Provider setup may outlive a refresh or a switch to HTTP.
             if !self.is_websocket_generation_active() {
                 return Ok(None);
             }
@@ -2470,18 +2468,18 @@ impl ResponsesHttpExecutor<'_> {
                 client_setup.agent_identity_telemetry.clone(),
                 pending_retry,
             )
-.map_err(|error| self.client.current_provider().map_api_error(error))?;
-turn_state.resolve_route(&client_setup.api_provider.base_url);
+            .map_err(|error| self.client.current_provider().map_api_error(error))?;
+            turn_state.resolve_route(&client_setup.api_provider.base_url);
             let request_route_recovery = RequestRouteRecovery::new(turn_state.route_recovery_allowed);
-client_setup.api_provider.retry.max_attempts = client_setup.api_provider.retry.max_attempts.saturating_sub(retry_offset);
-let notifier = self.request_retry_notifier.clone().map(|notify| {
-    Arc::new(move |mut event: RequestRetryEvent| {
-    event.retry_number = event.retry_number.saturating_add(retry_offset);
-event.max_attempts = event.max_attempts.saturating_add(retry_offset);
-notify(event);
+            client_setup.api_provider.retry.max_attempts = client_setup.api_provider.retry.max_attempts.saturating_sub(retry_offset);
+            let notifier = self.request_retry_notifier.clone().map(|notify| {
+                Arc::new(move |mut event: RequestRetryEvent| {
+                    event.retry_number = event.retry_number.saturating_add(retry_offset);
+                    event.max_attempts = event.max_attempts.saturating_add(retry_offset);
+                    notify(event);
                 }) as RequestRetryNotifier
             });
-let include_installation_id = request_auth_context.auth_header_attached;
+            let include_installation_id = request_auth_context.auth_header_attached;
             let (request_telemetry, sse_telemetry) = ModelClientSession::build_streaming_telemetry(
                 session_telemetry,
                 request_auth_context,
@@ -3184,9 +3182,9 @@ impl ModelClientSession {
                 while let Some(event) = stream.next().await {
                     match event {
                         Ok(ResponseEvent::Completed { .. }) => break,
-Err(err) if err.requires_http_fallback() || matches!(err.details(),
-    CodexErrorDetails::Stream(message) if message.contains("(close code: 1009)")) => {
-self.try_switch_fallback_transport();
+                        Err(err) if err.requires_http_fallback() || matches!(err.details(),
+                            CodexErrorDetails::Stream(message) if message.contains("(close code: 1009)")) => {
+                            self.try_switch_fallback_transport();
                             break;
                         }
                         Err(err) => return Err(err),
@@ -3195,9 +3193,9 @@ self.try_switch_fallback_transport();
                 }
                 Ok(())
             }
-Err(err) if err.requires_http_fallback() => {
-    self.try_switch_fallback_transport();
-Ok(())
+            Err(err) if err.requires_http_fallback() => {
+                self.try_switch_fallback_transport();
+                Ok(())
             }
             Err(err) => Err(err),
         }
@@ -3314,16 +3312,16 @@ Ok(())
         Ok(opened)
     }
 
-/// Release a failed socket; retained conversation items supply retry input.
-pub(crate) fn reset_retry_websocket_connection(&mut self) {
-    self.websocket_session.connection = None;
+    /// Release a failed socket; retained conversation items supply retry input.
+    pub(crate) fn reset_retry_websocket_connection(&mut self) {
+        self.websocket_session.connection = None;
     }
 
     /// Locks the session onto HTTP after a failed WebSocket request. Later requests, compactions
-/// and newly spawned sub-sessions use HTTP until a new session starts.
-pub(crate) fn try_switch_fallback_transport(&mut self) -> bool {
-    let activated = self.client.activate_responses_http_fallback();
-self.reset_websocket_session();
+    /// and newly spawned sub-sessions use HTTP until a new session starts.
+    pub(crate) fn try_switch_fallback_transport(&mut self) -> bool {
+        let activated = self.client.activate_responses_http_fallback();
+        self.reset_websocket_session();
         activated
     }
 }
@@ -3554,9 +3552,9 @@ where
     let consumer_dropped = CancellationToken::new();
     let consumer_dropped_for_stream = consumer_dropped.clone();
     let settlement_started = Arc::clone(&delivery.settlement_started);
-let provider = client.provider.load_full().provider.clone();
-let context_ids = client.context_ids.clone();
-let request_id = upstream_request_id.clone();
+    let provider = client.provider.load_full().provider.clone();
+    let context_ids = client.context_ids.clone();
+    let request_id = upstream_request_id.clone();
 
     tokio::spawn(async move {
         let mut logged_error = false;

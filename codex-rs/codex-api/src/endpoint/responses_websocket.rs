@@ -1146,7 +1146,6 @@ async fn run_websocket_response_stream(
     let mut seen_model_event = false;
     let mut progress_deadline = Instant::now() + first_event_timeout;
     let mut engine_timing_tracker = ResponseEngineTimingTracker::default();
-    let mut received_text = false;
     let mut awaiting_interrupt_ack = false;
     loop {
         let poll_start = Instant::now();

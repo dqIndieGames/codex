@@ -773,7 +773,7 @@ async fn process_sse_with_treatment(
         // and return the socket to the pool. The parser may already have buffered
         // bytes after completion. Only count additional body chunks here, stopping
         // at the first chunk that takes us past the size of a [DONE] marker.
-        let _ = timeout(FINAL_CHUNK_TIMEOUT, async {
+        let _ = tokio::time::timeout(FINAL_CHUNK_TIMEOUT, async {
             let mut remaining = b"data: [DONE]\r\n\r\n".len();
             while let Some(Ok(chunk)) = body.next().await {
                 if chunk.is_empty() || chunk.len() > remaining {

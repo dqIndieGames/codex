@@ -280,7 +280,7 @@ pub(crate) fn apply_record(items: &mut [ResponseItem], record: &ImagesShrunkItem
     }
     for (slot, image_url) in replacements {
         if let Some((image, detail)) = image_parts_mut(items, slot) {
-            *image = ImageReference::Inline { image_url };
+            *image = ImageReference::Inline { image_url: Arc::from(image_url) };
             *detail = Some(ImageDetail::Original);
         }
     }
