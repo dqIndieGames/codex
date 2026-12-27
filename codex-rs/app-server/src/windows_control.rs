@@ -424,6 +424,7 @@ async fn list_effective_providers(
     let read_response = config_api
         .read(ConfigReadParams {
             include_layers: true,
+            exclude_origins: None,
             cwd: None,
         })
         .await?;
@@ -489,6 +490,7 @@ async fn apply_provider_runtime_from_effective_provider(
     let read_response = match config_api
         .read(ConfigReadParams {
             include_layers: true,
+            exclude_origins: None,
             cwd: None,
         })
         .await

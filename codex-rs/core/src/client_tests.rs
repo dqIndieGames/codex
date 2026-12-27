@@ -3554,6 +3554,7 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
         .await?;
     drop(tx_event);
     let (last_response_tx, last_response_rx) = tokio::sync::oneshot::channel();
+    let client = test_model_client(SessionSource::Cli);
     let mut stream = super::OpenedModelResponse {
         wait_for_output: false,
         stream: codex_api::ResponseStream {
@@ -3565,7 +3566,8 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
         },
         telemetry: test_session_telemetry(),
         trace: attempt,
-        client: Arc::clone(&test_model_client(SessionSource::Cli).state),
+        client: Arc::clone(&client.state),
+        provider_runtime: client.provider_runtime_receiver(),
         interceptors: vec![Box::new(ReplaceOutput)],
         continuation: Some(last_response_tx),
         http_completed: None,

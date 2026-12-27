@@ -3417,6 +3417,7 @@ async fn create_paginated_thread_with_images(
             codex_home: codex_home.to_path_buf(),
             sqlite,
             default_model_provider_id: "mock_provider".to_string(),
+            rollout_batch_flush_enabled: true,
         },
         Some(state_db),
     );

@@ -973,10 +973,13 @@ mod thread_processor_behavior_tests {
         let session_provider = ModelProviderInfo {
             name: "session".to_string(),
             base_url: Some("http://127.0.0.1:8061/api/codex".to_string()),
+            model_catalog_url: None,
+            usage_url: None,
             env_key: None,
             env_key_instructions: None,
             experimental_bearer_token: None,
             auth: None,
+            gateway_oauth: None,
             aws: None,
             wire_api: WireApi::Responses,
             query_params: None,
@@ -988,25 +991,17 @@ mod thread_processor_behavior_tests {
             websocket_connect_timeout_ms: None,
             requires_openai_auth: false,
             supports_websockets: true,
+            supports_standalone_web_search: false,
+            capabilities: None,
+            project_id: None,
+            location: None,
+            credential_file: None,
+            include_internal_metadata: false,
         };
         let request_provider = ModelProviderInfo {
             name: "request".to_string(),
             base_url: Some("http://127.0.0.1:9999/api/codex".to_string()),
-            env_key: None,
-            env_key_instructions: None,
-            experimental_bearer_token: None,
-            auth: None,
-            aws: None,
-            wire_api: WireApi::Responses,
-            query_params: None,
-            http_headers: None,
-            env_http_headers: None,
-            request_max_retries: None,
-            stream_max_retries: None,
-            stream_idle_timeout_ms: None,
-            websocket_connect_timeout_ms: None,
-            requires_openai_auth: false,
-            supports_websockets: true,
+            ..session_provider.clone()
         };
         let config_manager = ConfigManager::new(
             temp_dir.path().to_path_buf(),
@@ -1118,6 +1113,7 @@ mod thread_processor_behavior_tests {
     fn collect_resume_override_mismatches_uses_current_provider_when_request_omits_provider() {
         let cwd = test_path_buf("/tmp").abs();
         let request = ThreadResumeParams {
+            use_search_mcp: None,
             thread_id: "thread-1".to_string(),
             history: None,
             path: None,
@@ -1138,6 +1134,10 @@ mod thread_processor_behavior_tests {
             initial_turns_page: None,
         };
         let config_snapshot = ThreadConfigSnapshot {
+            request_country: Default::default(),
+            turn_extension_init: Default::default(),
+            disabled_plugin_ids: Vec::new(),
+            full_access: false,
             model: "gpt-5".to_string(),
             model_provider_is_official: false,
             model_provider_id: "yunyi".to_string(),
@@ -1170,7 +1170,8 @@ mod thread_processor_behavior_tests {
         };
 
         assert_eq!(
-            collect_resume_override_mismatches(&request, &config_snapshot, None, Some("openai_http")),
+            collect_resume_override_mismatches(&request, &config_snapshot, None, Some("openai_http"))
+                .expect("valid resume request"),
             vec!["model_provider requested=openai_http active=yunyi".to_string()]
         );
     }
