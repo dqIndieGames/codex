@@ -13,7 +13,7 @@ attached:
 
 › draft during startup
 
-  GPT-6.2-Sol default · /tmp/project
+  GPT-6.3-Astra default · /tmp/project
 
 owned=true
 startup:
@@ -26,4 +26,4 @@ attached:
 
 › draft during startup
 
-  GPT-6.2-Sol default · /tmp/project
+  GPT-6.3-Astra default · /tmp/project

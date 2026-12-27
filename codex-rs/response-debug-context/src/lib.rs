@@ -176,6 +176,7 @@ pub fn telemetry_api_error_message(error: &ApiError) -> String {
         ApiError::RateLimitExceeded { .. } => "rate limit exceeded".to_string(),
         ApiError::RateLimit(_) => "rate limit".to_string(),
         ApiError::AccessProgramNotEnabled { .. } => "access program not enabled".to_string(),
+        ApiError::StrongSessionRequired { .. } => "stronger sign-in required".to_string(),
         ApiError::ContentPolicyViolation { .. } => "content policy violation".to_string(),
         ApiError::InvalidRequest { .. }
         | ApiError::InvalidAudioInput { .. }

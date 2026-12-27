@@ -103,6 +103,8 @@ fn exec_root_span_can_be_parented_from_trace_context() {
 #[test]
 fn builds_uncommitted_review_request() {
     let args = ReviewArgs {
+        memory: Default::default(),
+        new_conversation: Default::default(),
         uncommitted: true,
         base: None,
         commit: None,
@@ -122,6 +124,8 @@ fn builds_uncommitted_review_request() {
 #[test]
 fn builds_commit_review_request_with_title() {
     let args = ReviewArgs {
+        memory: Default::default(),
+        new_conversation: Default::default(),
         uncommitted: false,
         base: None,
         commit: Some("123456789".to_string()),
@@ -144,6 +148,8 @@ fn builds_commit_review_request_with_title() {
 #[test]
 fn builds_custom_review_request_trims_prompt() {
     let args = ReviewArgs {
+        memory: Default::default(),
+        new_conversation: Default::default(),
         uncommitted: false,
         base: None,
         commit: None,
@@ -266,6 +272,49 @@ fn lagged_event_warning_message_is_explicit() {
 }
 
 #[test]
+fn goal_updates_take_effect_in_turn_completion_order() {
+    let mut goal = GoalUpdates::default();
+    goal.update(Some("first"), ThreadGoalStatus::Active);
+    goal.update(Some("second"), ThreadGoalStatus::Complete);
+
+    goal.complete_turn("first");
+    assert!(goal.active);
+    // A stop notification can also arrive while waiting for the next turn.
+    goal.update(Some("first"), ThreadGoalStatus::BudgetLimited);
+    assert!(!goal.active);
+    goal.update(Some("first"), ThreadGoalStatus::Active);
+    assert!(goal.active);
+    goal.complete_turn("second");
+    assert!(!goal.active);
+    // A prompt submitted after an automatic resume turn inherits its result.
+    goal.complete_turn("prompt");
+    assert!(!goal.active);
+}
+
+#[test]
+fn mcp_progress_is_filtered_to_the_primary_turn() {
+    let progress = ServerNotification::McpToolCallProgress(
+        codex_app_server_protocol::McpToolCallProgressNotification {
+            thread_id: "thread-1".to_string(),
+            turn_id: "turn-1".to_string(),
+            item_id: "call-1".to_string(),
+            message: "Queued".to_string(),
+        },
+    );
+    let outcomes = [
+        ("thread-1", "turn-1"),
+        ("thread-2", "turn-1"),
+        ("thread-1", "turn-2"),
+    ]
+    .map(|(thread_id, turn_id)| {
+        should_process_notification(
+            &progress, thread_id, turn_id, /*cloud_turn_started*/ None,
+        )
+    });
+    assert_eq!(outcomes, [true, false, false]);
+}
+
+#[test]
 fn runtime_warnings_are_filtered_to_the_primary_thread() {
     let primary_thread_id = "thread-1";
     let turn_id = "turn-1";
@@ -354,6 +403,7 @@ async fn resume_lookup_model_providers_default_to_all_providers() {
     config.model_provider_id = "test-provider".to_string();
 
     let last_args = crate::cli::ResumeArgs {
+        prompt_options: Default::default(),
         session_id: None,
         last: true,
         all: false,
@@ -361,6 +411,7 @@ async fn resume_lookup_model_providers_default_to_all_providers() {
         prompt: None,
     };
     let named_args = crate::cli::ResumeArgs {
+        prompt_options: Default::default(),
         session_id: Some("named-session".to_string()),
         last: false,
         all: false,
@@ -416,6 +467,7 @@ fn turn_items_for_thread_returns_matching_turn_items() {
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: vec![ThreadItem::untimed(
                     AppServerThreadItemPayload::AgentMessage {
+                        file_environment: None,
                         moderation: None,
                         id: "msg-1".to_string(),
                         text: "hello".to_string(),
@@ -453,6 +505,7 @@ fn turn_items_for_thread_returns_matching_turn_items() {
         turn_items_for_thread(&thread, "turn-1"),
         Some(vec![ThreadItem::untimed(
             AppServerThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "msg-1".to_string(),
                 text: "hello".to_string(),
@@ -620,17 +673,20 @@ async fn thread_resume_params_only_include_explicit_approval_overrides() {
 }
 
 #[tokio::test]
-async fn inherited_permissions_preserve_managed_validation_with_saved_never() {
+async fn named_and_legacy_permissions_preserve_managed_fallbacks() {
     let codex_home = tempdir().expect("create temp codex home");
     let cwd = tempdir().expect("create temp cwd");
-    std::fs::write(
-        codex_home.path().join("config.toml"),
-        r#"
+    let config_path = codex_home.path().join("config.toml");
+    let config_toml = r#"
+default_permissions = "dev"
 approval_policy = "on-request"
 approvals_reviewer = "auto_review"
-"#,
-    )
-    .expect("write config");
+
+[permissions.dev.filesystem]
+":root" = "write"
+":workspace_roots" = "deny"
+"#;
+    std::fs::write(&config_path, config_toml).expect("write config");
     let requirements_path = codex_home.path().join("requirements.toml");
     std::fs::write(
         &requirements_path,
@@ -664,6 +720,37 @@ allowed_sandbox_modes = ["read-only", "workspace-write"]
         sandbox_mode: None,
         ..resume_overrides
     };
+    let restricted = builder(resume_overrides.clone())
+        .build()
+        .await
+        .expect("load constrained profile");
+    // The default can change while exec waits for stdin.
+    std::fs::write(
+        &config_path,
+        config_toml.replace("\"dev\"", "\":workspace\""),
+    )
+    .unwrap();
+    let start = thread_start_params_from_config(&restricted, &ThreadSource::User);
+    let fork = inherited_thread_permissions(&restricted, &resume_overrides).unwrap();
+    assert_eq!(
+        (start.sandbox, start.permissions.as_deref()),
+        (None, Some("dev"))
+    );
+    assert_eq!(
+        (fork.sandbox, fork.permissions.as_deref()),
+        (None, Some("dev"))
+    );
+    let reloaded = builder(ConfigOverrides {
+        default_permissions: fork.permissions,
+        ..resume_overrides.clone()
+    })
+    .build()
+    .await
+    .unwrap();
+    assert_eq!(
+        reloaded.permissions.effective_permission_profile(),
+        restricted.permissions.effective_permission_profile()
+    );
     let named_config = builder(resume_overrides.clone())
         .cli_overrides(vec![(
             "default_permissions".into(),
@@ -809,20 +896,13 @@ async fn thread_lifecycle_params_include_legacy_sandbox_when_no_active_profile()
     assert_eq!(resume_params.permissions, None);
 }
 
-#[tokio::test]
-async fn session_configured_from_thread_response_uses_review_policy_from_response() {
-    let codex_home = tempdir().expect("create temp codex home");
-    let cwd = tempdir().expect("create temp cwd");
-    let config = ConfigBuilder::default()
-        .codex_home(codex_home.path().to_path_buf())
-        .fallback_cwd(Some(cwd.path().to_path_buf()))
-        .build()
-        .await
-        .expect("build config");
+#[test]
+fn session_configured_from_thread_response_uses_live_permissions_and_review_policy() {
     let response = sample_thread_start_response();
 
-    let event = session_configured_from_thread_start_response(&response, &config)
-        .expect("build bootstrap session configured event");
+    let event =
+        session_configured_from_thread_start_response(&response, PermissionProfile::read_only())
+            .expect("build bootstrap session configured event");
 
     assert_eq!(
         event.session_id.to_string(),
@@ -833,43 +913,16 @@ async fn session_configured_from_thread_response_uses_review_policy_from_respons
         "67e55044-10b1-426f-9247-bb680e5fe0c8"
     );
     assert_eq!(event.approvals_reviewer, ApprovalsReviewer::AutoReview);
+    assert_eq!(event.permission_profile, PermissionProfile::read_only());
 }
 
-#[tokio::test]
-async fn session_configured_from_thread_response_uses_permission_profile_from_config() {
-    let codex_home = tempdir().expect("create temp codex home");
-    let cwd = tempdir().expect("create temp cwd");
-    let config = ConfigBuilder::default()
-        .codex_home(codex_home.path().to_path_buf())
-        .fallback_cwd(Some(cwd.path().to_path_buf()))
-        .build()
-        .await
-        .expect("build config");
+#[test]
+fn session_configured_from_thread_response_preserves_thread_source() {
     let response = sample_thread_start_response();
 
-    let event = session_configured_from_thread_start_response(&response, &config)
-        .expect("build bootstrap session configured event");
-
-    assert_eq!(
-        event.permission_profile,
-        config.permissions.effective_permission_profile()
-    );
-}
-
-#[tokio::test]
-async fn session_configured_from_thread_response_preserves_thread_source() {
-    let codex_home = tempdir().expect("create temp codex home");
-    let cwd = tempdir().expect("create temp cwd");
-    let config = ConfigBuilder::default()
-        .codex_home(codex_home.path().to_path_buf())
-        .fallback_cwd(Some(cwd.path().to_path_buf()))
-        .build()
-        .await
-        .expect("build config");
-    let response = sample_thread_start_response();
-
-    let event = session_configured_from_thread_start_response(&response, &config)
-        .expect("build bootstrap session configured event");
+    let event =
+        session_configured_from_thread_start_response(&response, PermissionProfile::read_only())
+            .expect("build bootstrap session configured event");
 
     assert_eq!(
         event.thread_source,
@@ -877,24 +930,17 @@ async fn session_configured_from_thread_response_preserves_thread_source() {
     );
 }
 
-#[tokio::test]
-async fn session_configured_from_thread_response_preserves_parent_thread_id() {
-    let codex_home = tempdir().expect("create temp codex home");
-    let cwd = tempdir().expect("create temp cwd");
-    let config = ConfigBuilder::default()
-        .codex_home(codex_home.path().to_path_buf())
-        .fallback_cwd(Some(cwd.path().to_path_buf()))
-        .build()
-        .await
-        .expect("build config");
+#[test]
+fn session_configured_from_thread_response_preserves_parent_thread_id() {
     let parent_thread_id = ThreadId::new();
     let forked_from_id = ThreadId::new();
     let mut response = sample_thread_start_response();
     response.thread.parent_thread_id = Some(parent_thread_id.to_string());
     response.thread.forked_from_id = Some(forked_from_id.to_string());
 
-    let event = session_configured_from_thread_start_response(&response, &config)
-        .expect("build bootstrap session configured event");
+    let event =
+        session_configured_from_thread_start_response(&response, PermissionProfile::read_only())
+            .expect("build bootstrap session configured event");
 
     assert_eq!(event.parent_thread_id, Some(parent_thread_id));
     assert_eq!(event.forked_from_id, Some(forked_from_id));
@@ -902,6 +948,7 @@ async fn session_configured_from_thread_response_preserves_parent_thread_id() {
 
 fn sample_thread_start_response() -> ThreadStartResponse {
     ThreadStartResponse {
+        isolated_dynamic_tools: false,
         disabled_plugin_ids: Vec::new(),
         thread: codex_app_server_protocol::Thread {
             originator: None,

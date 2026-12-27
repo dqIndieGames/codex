@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(crate) struct SamplingRequest {
-    id: Uuid,
+    pub(crate) id: Uuid,
     attempts: u32,
     kind: SamplingKind,
 }
@@ -63,6 +63,7 @@ impl SamplingRequest {
         send: impl Future<Output = Result<OpenedModelResponse>>,
     ) -> Result<SamplingStream> {
         self.attempts += 1;
+        // local3 retains the HTTP fallback across subsequent turns and compactions.
         let sampling_turn = match self.kind {
             SamplingKind::Sampling => Some(Arc::clone(&step.turn)),
             SamplingKind::ForegroundCompaction | SamplingKind::BackgroundCompaction => None,

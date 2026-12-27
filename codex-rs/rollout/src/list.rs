@@ -931,13 +931,27 @@ impl SummaryFilters {
                 .as_ref()
                 .is_none_or(|matcher| matcher.matches(summary.model_provider.as_deref()))
             && self.cwd_filters.as_deref().is_none_or(|filters| {
-                summary.cwd.as_ref().is_some_and(|cwd| {
-                    filters
-                        .iter()
-                        .any(|filter| path_utils::paths_match_after_normalization(cwd, filter))
-                })
+                summary
+                    .cwd
+                    .as_ref()
+                    .is_some_and(|cwd| matches_cwd_filters(cwd, filters))
             })
     }
+}
+
+/// Match a thread-list working directory against the requested project roots.
+pub fn matches_cwd_filters(cwd: &Path, filters: &[PathBuf]) -> bool {
+    // An exact match later in the list saves resolving all the earlier roots.
+    if filters.len() > 1
+        && filters
+            .iter()
+            .any(|root| root.as_os_str() == cwd.as_os_str())
+    {
+        return true;
+    }
+    filters
+        .iter()
+        .any(|root| path_utils::paths_match_after_normalization(cwd, root))
 }
 
 fn read_head_summary(
@@ -1150,6 +1164,7 @@ fn event_msg_preview(event: &EventMsg) -> Option<String> {
             TurnItem::UserMessage(user) => {
                 user_message_preview(&user.as_legacy_user_message_event())
             }
+            TurnItem::FunctionCallOutput(output) => codex_state::delivered_prompt_preview(output),
             _ => None,
         },
         EventMsg::ThreadGoalUpdated(event) => {
@@ -1190,54 +1205,80 @@ impl std::error::Error for MetadataReadError {
 /// Read the SessionMetaLine from the head of a rollout file for reuse by
 /// callers that need the session metadata (e.g. to derive a cwd for config).
 pub async fn read_session_meta_line(path: &Path) -> io::Result<SessionMetaLine> {
-    let mut lines = compression::open_rollout_line_reader(path).await?;
+    let lines = compression::open_rollout_line_reader(path).await?;
+    read_session_meta_from_lines(path, lines).await
+}
+
+/// Reads the session header using the supplied rollout reader and its decoded-byte limit.
+pub async fn read_session_meta_from_lines(
+    path: &Path,
+    mut lines: compression::RolloutLineReader,
+) -> io::Result<SessionMetaLine> {
     while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(rollout_line) = crate::parse_rollout_line(trimmed) else {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                crate::recorder::reject_unknown_thread_history_mode(&value).map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        MetadataReadError {
-                            reason: "invalid_history_mode",
-                            error,
-                        },
-                    )
-                })?;
-            }
-            continue;
-        };
-        match rollout_line.item {
-            RolloutItem::SessionMeta(session_meta_line) => return Ok(*session_meta_line),
-            RolloutItem::ResponseItem(_) | RolloutItem::InterAgentCommunication(_) => {
-                return Err(io::Error::other(MetadataReadError {
-                    reason: "response_before_metadata",
-                    error: io::Error::other(format!(
-                        "rollout at {} does not start with session metadata",
-                        path.display()
-                    )),
-                }));
-            }
-            RolloutItem::InterAgentCommunicationMetadata { .. }
-            | RolloutItem::Compacted(_)
-            | RolloutItem::TurnContext(_)
-            | RolloutItem::TokenUsageRecord(_)
-            | RolloutItem::WorldState(_)
-            | RolloutItem::RealtimeItem(_)
-            | RolloutItem::ImagesShrunk(_)
-            | RolloutItem::RetainedContext(_)
-            | RolloutItem::DynamicToolsUpdated { .. }
-            | RolloutItem::SecurityRiskScore(_)
-            | RolloutItem::EventMsg { .. } => {}
+        if let Some(header) = session_meta_from_head_line(path, &line)? {
+            return Ok(header);
         }
     }
-    Err(io::Error::other(MetadataReadError {
+    Err(missing_session_meta(path))
+}
+
+/// Reads the original session header from an already-frozen, decoded rollout prefix.
+pub fn read_session_meta_from_bytes(path: &Path, bytes: &[u8]) -> io::Result<SessionMetaLine> {
+    for line in bytes.split(|byte| *byte == b'\n') {
+        let line = std::str::from_utf8(line)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if let Some(header) = session_meta_from_head_line(path, line)? {
+            return Ok(header);
+        }
+    }
+    Err(missing_session_meta(path))
+}
+
+fn session_meta_from_head_line(path: &Path, line: &str) -> io::Result<Option<SessionMetaLine>> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return Ok(None);
+    };
+    crate::recorder::reject_unknown_thread_history_mode(&value).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            MetadataReadError {
+                reason: "invalid_history_mode",
+                error,
+            },
+        )
+    })?;
+    let Ok(mut line) = crate::decode_rollout_line(value) else {
+        return Ok(None);
+    };
+    if let RolloutItem::SessionMeta(header) = line.item {
+        return Ok(Some(*header));
+    }
+    let before_header = || {
+        io::Error::other(format!(
+            "rollout at {} does not start with session metadata",
+            path.display()
+        ))
+    };
+    if matches!(
+        line.item,
+        RolloutItem::ResponseItem(_) | RolloutItem::InterAgentCommunication(_)
+    ) {
+        return Err(io::Error::other(MetadataReadError {
+            reason: "response_before_metadata",
+            error: before_header(),
+        }));
+    }
+    if !crate::rollout_image_references(std::slice::from_mut(&mut line.item)).is_empty() {
+        return Err(before_header());
+    }
+    Ok(None)
+}
+
+fn missing_session_meta(path: &Path) -> io::Error {
+    io::Error::other(MetadataReadError {
         reason: "missing_metadata",
         error: io::Error::other(format!("rollout at {} is empty", path.display())),
-    }))
+    })
 }
 
 async fn file_modified_time(path: &Path) -> io::Result<Option<OffsetDateTime>> {

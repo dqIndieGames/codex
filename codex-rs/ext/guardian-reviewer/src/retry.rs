@@ -201,6 +201,7 @@ pub fn should_retry_guardian_review(outcome: &GuardianReviewOutcome) -> bool {
             | CodexErrorInfo::ApiKeySpendLimitExceeded
             | CodexErrorInfo::ProjectSpendLimitExceeded
             | CodexErrorInfo::OrganizationSpendLimitExceeded
+            | CodexErrorInfo::GatewaySpendLimitExceeded
             | CodexErrorInfo::InferenceHookDenied
             | CodexErrorInfo::CyberPolicy
             | CodexErrorInfo::BioPolicy

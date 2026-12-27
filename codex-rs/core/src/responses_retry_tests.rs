@@ -188,6 +188,37 @@ async fn sampling_retry_does_not_warn_on_intermediate_stream_error(request: Resp
     );
 }
 
+#[tokio::test]
+async fn http_lock_outlasts_retry_deadline_and_next_request() {
+    let (session, _turn) = make_session_and_context().await;
+    let client = &session.services.model_client;
+    let mut stream = client.new_session();
+    tokio::time::pause();
+    let advice = RetryAfter::from_delay(Duration::from_mins(10)).expect("retry deadline");
+    let error = CodexErr::ServerOverloaded.with_retry_after(advice);
+    assert!(stream.try_switch_fallback_transport());
+
+    tokio::time::advance(Duration::from_mins(5)).await;
+    assert!(!client.responses_websocket_enabled());
+
+    tokio::time::advance(Duration::from_mins(5)).await;
+    assert!(tokio::time::Instant::now() >= error.retry_after().expect("deadline").deadline());
+    // A 426 on the HTTP POST is not a WebSocket handshake rejection.
+    let http_error = CodexErr::UnexpectedStatus(UnexpectedResponseError {
+        status: StatusCode::UPGRADE_REQUIRED,
+        body: String::new(),
+        user_message: None,
+        url: None,
+        cf_ray: None,
+        request_id: None,
+        identity_authorization_error: None,
+        identity_error_code: None,
+    });
+    assert!(!http_error.requires_http_fallback());
+    assert!(!stream.try_switch_fallback_transport());
+    assert!(!client.responses_websocket_enabled());
+}
+
 /// Product truth: local3 checklist section 3.1 preserves the server deadline.
 #[tokio::test(start_paused = true)]
 async fn stream_retry_preserves_short_and_long_server_deadlines() {

@@ -1,10 +1,16 @@
 use super::ContextInput;
+use crate::async_scorer::sampler::tests::sample_request;
 use codex_context_fragments::AnnotatedContent;
 use codex_context_fragments::message_from_parts;
 use codex_extension_api::ConversationHistorySnapshot;
 use codex_extension_api::ResponseItem;
 use codex_guardian_context::ContextTarget;
+use codex_guardian_context::DEFAULT_MAX_INPUT_TOKENS;
+use codex_guardian_context::ElasticBudgetConfig;
+use codex_guardian_context::ElasticSection;
+use codex_guardian_context::ElasticSectionLimits;
 use codex_guardian_context::MANUAL_APPROVAL_CONTENT_KIND;
+use codex_guardian_reviewer::ConversationState;
 use codex_protocol::AgentPath;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::AgentMessageInputContent;
@@ -22,6 +28,7 @@ use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::TruncationPolicy;
 use core_test_support::responses::user_message_item;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
 
 use super::MANUAL_APPROVAL_DEVELOPER_PREFIX;
 use super::MAX_MESSAGE_ENTRY_TOKENS;
@@ -39,7 +46,7 @@ impl super::TranscriptConfig {
         input: ContextInput<'_>,
     ) -> Result<super::CollectedTranscript, codex_guardian_context::SectionError> {
         let retained = input.history.retained_context();
-        self.collect_with_retained(input, retained)
+        self.collect_with_retained(input, retained, |_, _| false)
     }
 
     fn build_context(
@@ -1185,6 +1192,66 @@ fn transcript_evicts_non_user_entries_in_cacheable_chunks() {
 }
 
 #[test]
+fn async_elastic_budget_preserves_only_matching_exec_results_in_full() {
+    let mut budget = ElasticBudgetConfig {
+        selected_exec_tool_names: vec!["update_plan".into()],
+        ..Default::default()
+    };
+    let available =
+        DEFAULT_MAX_INPUT_TOKENS - usize::try_from(budget.total_minimum_tokens()).unwrap();
+    budget.sections.insert(
+        ElasticSection::TranscriptSelectedExecResults,
+        ElasticSectionLimits::new(available, available).unwrap(),
+    );
+    let tool_cap = budget
+        .section_limits(ElasticSection::TranscriptTools)
+        .max_section_entry_tokens();
+    let text = "x".repeat(TruncationPolicy::Tokens(tool_cap).byte_budget());
+    let items = ["selected", "ordinary"].map(|call_id| ResponseItem::CustomToolCallOutput {
+        id: None,
+        call_id: call_id.into(),
+        name: None,
+        output: FunctionCallOutputPayload::from_text(format!("{call_id} {text}")),
+        internal_chat_message_metadata_passthrough: None,
+    });
+    let evidence = TranscriptConfig {
+        elastic: Some(budget),
+        ..Default::default()
+    }.collect_with_retained(
+        ContextInput {
+            target: ContextTarget::Async,
+            history: &TestConversationHistory(&items),
+            root_conversation: &[],
+            root_conversation_candidates: None,
+            trusted_user_answers: &[],
+            planned_action: None,
+            permissions: None,
+            previous_reviews: None,
+            trusted_tool: None,
+            trusted_skill_paths: &[],
+            node_repl_images: None,
+        },
+        /*retained_context*/ None,
+        |output, names| {
+            assert_eq!(names, ["update_plan"]);
+            matches!(output, ResponseItem::CustomToolCallOutput { call_id, .. } if call_id == "selected")
+        },
+    ).unwrap();
+    let request = sample_request("parent")
+        .prepare_retained(
+            &evidence,
+            &mut ConversationState::default(),
+            DEFAULT_MAX_INPUT_TOKENS,
+        )
+        .unwrap();
+    let input =
+        serde_json::to_string(&request.input.iter().map(|i| &i.item).collect::<Vec<_>>()).unwrap();
+    assert!(input.contains(&format!("selected {text}")));
+    assert!(input.contains("ordinary "));
+    assert!(!input.contains(&format!("ordinary {text}")));
+}
+
+#[test]
 fn transcript_truncates_tool_results_using_standard_budget() {
     let output = format!("first {} last", "evidence ".repeat(5_000));
     let items = vec![
@@ -1310,7 +1377,7 @@ fn transcript_omits_media_payloads_and_keeps_readable_content() {
                 },
                 ContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: format!("data:image/png;base64,{oversized_image}"),
+                        image_url: Arc::from(format!("data:image/png;base64,{oversized_image}")),
                     },
                     detail: None,
                 },
@@ -1334,7 +1401,7 @@ fn transcript_omits_media_payloads_and_keeps_readable_content() {
                 },
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,tool-image".to_string(),
+                        image_url: Arc::from("data:image/png;base64,tool-image"),
                     },
                     detail: None,
                 },
@@ -1349,7 +1416,7 @@ fn transcript_omits_media_payloads_and_keeps_readable_content() {
             id: None,
             status: "completed".to_string(),
             revised_prompt: Some("A screenshot.".to_string()),
-            result: oversized_image,
+            result: Arc::from(oversized_image),
             internal_chat_message_metadata_passthrough: None,
         },
         ResponseItem::ToolSearchCall {

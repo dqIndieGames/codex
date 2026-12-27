@@ -51,6 +51,7 @@ const EXPERIMENTAL_CLIENT_METHOD_DEPENDENCY_TYPES: &[&str] = &[
     "BedrockEnvironmentCredential",
     "EnvironmentShellInfo",
     "EnvironmentStatusKind",
+    "FeedbackModelRequestShare",
     "GuardianAssessmentOutcome",
     "GuardianRootEvidenceMessage",
     "GuardianRootEvidence",
@@ -136,7 +137,12 @@ pub fn generate_ts_with_options(
 
     crate::StartupGatewayOAuthChangedNotification::export_all_to(out_dir)?;
     ClientRequest::export_all_to(out_dir)?;
-    export_client_responses(out_dir)?;
+    export_client_responses(out_dir, options.experimental_api)?;
+    if options.experimental_api {
+        // Both item methods export ThreadListEntry. Keep the narrower type for
+        // clients that omit deferImages and can rely on inline images.
+        <crate::ThreadItemEntry>::export_all_to(out_dir)?;
+    }
     ClientNotification::export_all_to(out_dir)?;
     crate::UserVerificationRpcError::export_all_to(out_dir)?;
     crate::ModelProviderError::export_all_to(out_dir)?;
@@ -249,7 +255,7 @@ pub fn generate_json_with_experimental(out_dir: &Path, experimental_api: bool) -
         "v2::ModelProviderError",
     )?);
     schemas.extend(export_client_param_schemas(out_dir)?);
-    schemas.extend(export_client_response_schemas(out_dir)?);
+    schemas.extend(export_client_response_schemas(out_dir, experimental_api)?);
     schemas.extend(export_server_param_schemas(out_dir)?);
     schemas.extend(export_server_response_schemas(out_dir)?);
     schemas.extend(export_client_notification_schemas(out_dir)?);
@@ -2436,12 +2442,25 @@ mod tests {
                 let legacy_optional_nullable_field = (path
                     == Path::new("v2/FsGetMetadataResponse.ts")
                     && field_prefix.trim() == "sizeBytes?")
+                    // Sites updates distinguish omitted (inherit) from null (clear).
+                    || (path == Path::new("v2/SiteReceipt.ts")
+                        && matches!(field_prefix, "schedule_suggestion?" | "has_mcp?"))
+                    || (path == Path::new("v2/SitePublication.ts") && field_prefix == "has_mcp?")
                     || (path == Path::new("v2/GetAccountTokenUsageResponse.ts")
                         && field_prefix.trim() == "threadUsage?")
                     || (path == Path::new("v2/ThreadUsage.ts")
                         && field_prefix.trim() == "nativeUsageUsdMicros?")
                     || (path == Path::new("v2/ThreadItem.ts")
                         && matches!(field_prefix.trim(), "startedAtMs?" | "completedAtMs?"))
+                    // Clients pass history items to TurnToolOutput helpers. Older servers omit
+                    // the kind and current servers return null for unclassified outputs.
+                    || ((path == Path::new("v2/ThreadItem.ts")
+                        || path == Path::new("v2/TurnToolOutput.ts"))
+                        && field_prefix.trim() == "kind?"
+                        && contents[colon_idx + 1..].trim_start().starts_with("FunctionCallOutputKind | null"))
+                    || ((path == Path::new("v2/ThreadResumeResponse.ts")
+                        || path == Path::new("v2/ThreadTurnsListResponse.ts"))
+                        && field_prefix.trim() == "itemsRevision?")
                     || (path == Path::new("v2/McpServerOauthLoginCompletedNotification.ts")
                         && field_prefix.trim() == "loginId?")
                     || (path == Path::new("v2/McpServerStatusUpdatedNotification.ts")

@@ -1,3 +1,4 @@
+use crate::agent::helper_daybreak::turn::SavedProgramResolution;
 pub use codex_api::ResponseEvent;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::error::CodexErr;
@@ -46,6 +47,10 @@ pub struct Prompt {
     pub(crate) prompt_cache_ttl: Option<crate::PromptCacheTtl>,
 
     pub(crate) cyber_access_program: Option<codex_protocol::turn_input::CyberAccessProgram>,
+
+    /// Bind each request, including retries and compaction, to the saved choice's owner.
+    #[serde(skip)]
+    pub(crate) saved_program: Option<Arc<SavedProgramResolution>>,
 }
 
 impl Default for Prompt {
@@ -59,6 +64,7 @@ impl Default for Prompt {
             output_schema_strict: true,
             prompt_cache_ttl: None,
             cyber_access_program: None,
+            saved_program: None,
         }
     }
 }
@@ -93,7 +99,7 @@ fn normalize_image_details(items: &mut [ResponseItem], model_info: &ModelInfo) {
             ResponseItem::Message { content, .. } => {
                 for content_item in content {
                     if let ContentItem::InputImage { image, detail } = content_item {
-                        normalize_image_detail(image, detail, model_info);
+                        prepare_image_detail(image, detail, model_info);
                     }
                 }
             }
@@ -104,7 +110,7 @@ fn normalize_image_details(items: &mut [ResponseItem], model_info: &ModelInfo) {
                         if let FunctionCallOutputContentItem::InputImage { image, detail } =
                             content_item
                         {
-                            normalize_image_detail(image, detail, model_info);
+                            prepare_image_detail(image, detail, model_info);
                         }
                     }
                 }
@@ -128,7 +134,7 @@ fn normalize_image_details(items: &mut [ResponseItem], model_info: &ModelInfo) {
     }
 }
 
-fn normalize_image_detail(
+fn prepare_image_detail(
     image: &mut ImageReference,
     detail: &mut Option<ImageDetail>,
     model_info: &ModelInfo,
@@ -146,6 +152,10 @@ fn normalize_image_detail(
     {
         *image_url = prepared.into_data_url();
     }
+    normalize_image_detail(detail, model_info);
+}
+
+pub(crate) fn normalize_image_detail(detail: &mut Option<ImageDetail>, model_info: &ModelInfo) {
     if model_info.use_responses_lite {
         *detail = None;
     } else if *detail == Some(ImageDetail::Original) && !model_info.supports_image_detail_original {

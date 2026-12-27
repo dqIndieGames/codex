@@ -19,17 +19,18 @@ use crate::AudioControls;
 use crate::AudioDeviceSelection;
 use crate::ConnectionError;
 use crate::SessionDescription;
+use crate::VoiceCall;
 use crate::VoiceHost;
 
-// Handshake (5s), runtime initialization (30s), offer gathering (20s), plus overhead.
-const STARTUP_WAIT: Duration = Duration::from_secs(/*secs*/ 60);
+// Handshake (30s), runtime initialization (30s), call and media claims (10s), offer gathering (20s), plus overhead.
+const STARTUP_WAIT: Duration = Duration::from_secs(/*secs*/ 95);
 // An in-flight request (5s), answer (20s), devices (5s), controls (5s), plus overhead.
 const ANSWER_WAIT: Duration = Duration::from_secs(/*secs*/ 40);
 static RUNTIME: Mutex<Option<Arc<tokio::runtime::Runtime>>> = Mutex::new(None);
 
 enum Command {
     Answer(
-        SessionDescription,
+        crate::Message,
         blocking::SyncSender<std::result::Result<(), crate::ConnectionError>>,
     ),
     Controls(AudioControls),
@@ -97,6 +98,7 @@ impl RealtimeWebrtcSession {
     pub fn start(
         abort: AbortRegistration,
         selection: AudioDeviceSelection,
+        call: VoiceCall,
     ) -> Result<StartedRealtimeWebrtcSession> {
         let package = codex_install_context::InstallContext::current()
             .package_layout
@@ -139,6 +141,7 @@ impl RealtimeWebrtcSession {
             .spawn(move || {
                 let mut receiver = receiver;
                 let task = async {
+                    report_failure(ConnectionError::Transport, call.claim().await)?;
                     let host = report_failure(
                         ConnectionError::HelperStartup,
                         VoiceHost::connect(&package, &build_commit).await,
@@ -147,8 +150,10 @@ impl RealtimeWebrtcSession {
                         ConnectionError::RuntimeInitialization,
                         host.initialize_runtime().await,
                     )?;
-                    let (host, sdp) =
-                        report_failure(ConnectionError::Transport, host.start_transport().await)?;
+                    let (host, sdp) = report_failure(
+                        ConnectionError::Transport,
+                        host.start_transport(call.media_path.clone()).await,
+                    )?;
                     offer
                         .send(Ok(sdp.into_sdp()))
                         .map_err(|_| anyhow::anyhow!("voice startup cancelled"))?;
@@ -221,8 +226,15 @@ impl RealtimeWebrtcSessionHandle {
     ) -> std::result::Result<(), crate::ConnectionError> {
         let sdp =
             SessionDescription::try_from(answer).map_err(|_| crate::ConnectionError::Failed)?;
+        self.submit_answer(crate::Message::ApplyAnswer { sdp })
+    }
+
+    fn submit_answer(
+        &self,
+        answer: crate::Message,
+    ) -> std::result::Result<(), crate::ConnectionError> {
         let (complete, result) = blocking::sync_channel(/*bound*/ 1);
-        self.send(Command::Answer(sdp, complete))
+        self.send(Command::Answer(answer, complete))
             .map_err(|_| crate::ConnectionError::Failed)?;
         match result.recv_timeout(ANSWER_WAIT) {
             Ok(result) => result,
@@ -285,9 +297,9 @@ async fn run(
         tokio::select! {
             biased;
             command = commands.recv() => match command {
-                Some(Command::Answer(sdp, complete)) if !connected => {
+                Some(Command::Answer(answer, complete)) if !connected => {
                     let startup = async {
-                        let mut host = report_failure(ConnectionError::Transport, host.apply_answer(sdp).await)?;
+                        let mut host = report_failure(ConnectionError::Transport, host.apply_answer_message(answer).await)?;
                         host = report_failure(ConnectionError::AudioDevices, host.open_devices(selection.clone()).await)?;
                         let applied = startup_controls(commands, controls, |initial| {
                             host.begin_audio_controls(initial)

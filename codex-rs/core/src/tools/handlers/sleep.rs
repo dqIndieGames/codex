@@ -1,3 +1,4 @@
+use crate::SleepRequest;
 use crate::context::CurrentTimeUnavailable;
 use crate::function_tool::FunctionCallError;
 use crate::tools::context::FunctionToolOutput;
@@ -79,11 +80,12 @@ impl ToolExecutor<ToolInvocation> for SleepHandler {
         Box::pin(async move {
             let ToolInvocation {
                 session,
-                turn,
+                step_context,
                 call_id,
                 payload,
                 ..
             } = invocation;
+            let turn = step_context.turn.clone();
             let ToolPayload::Function { arguments } = payload else {
                 return Err(FunctionCallError::RespondToModel(format!(
                     "{TOOL_NAME} handler received unsupported payload"
@@ -113,10 +115,12 @@ impl ToolExecutor<ToolInvocation> for SleepHandler {
             let sleep_result = if pending_activity.is_some() {
                 Ok(true)
             } else {
-                let sleep = session
-                    .services
-                    .time_provider
-                    .sleep(session.thread_id, Duration::from_millis(args.duration_ms));
+                let sleep = session.services.time_provider.sleep(SleepRequest {
+                    thread_id: session.thread_id,
+                    turn_id: turn.sub_id.clone(),
+                    call_id: item.id(),
+                    duration: Duration::from_millis(args.duration_ms),
+                });
                 tokio::pin!(sleep);
                 tokio::select! {
                     result = &mut sleep => result.map(|()| false),

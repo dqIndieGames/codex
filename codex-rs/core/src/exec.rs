@@ -37,6 +37,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandOutputDeltaEvent;
 use codex_protocol::protocol::ExecOutputStream;
 use codex_sandboxing::SandboxCommand;
+use codex_sandboxing::SandboxDenial;
 use codex_sandboxing::SandboxExecRequest;
 use codex_sandboxing::SandboxExecutables;
 use codex_sandboxing::SandboxManager;
@@ -47,14 +48,6 @@ use codex_sandboxing::SandboxTransformRequest;
 use codex_sandboxing::SandboxType;
 use codex_sandboxing::SandboxablePreference;
 use codex_sandboxing::WindowsSandboxFilesystemOverrides;
-pub(crate) use codex_sandboxing::is_likely_sandbox_denied;
-#[cfg(test)]
-use codex_sandboxing::permission_profile_supports_windows_restricted_token_sandbox;
-use codex_sandboxing::record_filesystem_sandbox_violation;
-#[cfg(test)]
-use codex_sandboxing::resolve_windows_elevated_filesystem_overrides;
-#[cfg(test)]
-use codex_sandboxing::resolve_windows_restricted_token_filesystem_overrides;
 #[cfg(any(test, target_os = "windows"))]
 use codex_sandboxing::windows_sandbox_uses_elevated_backend;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -430,6 +423,7 @@ pub(crate) async fn capture_sandbox_request(
     let SandboxExecRequest {
         command,
         native_program,
+        attached_fds,
         cwd,
         env,
         network,
@@ -474,6 +468,7 @@ pub(crate) async fn capture_sandbox_request(
     let raw_output_result = get_raw_output_result(
         params,
         native_program,
+        attached_fds,
         network_sandbox_policy,
         stdout_stream,
         after_spawn,
@@ -492,6 +487,7 @@ pub(crate) async fn capture_sandbox_request(
 async fn get_raw_output_result(
     params: ExecParams,
     native_program: Option<OsString>,
+    attached_fds: Vec<i32>,
     network_sandbox_policy: NetworkSandboxPolicy,
     stdout_stream: Option<StdoutStream>,
     after_spawn: Option<Box<dyn FnOnce() + Send>>,
@@ -519,6 +515,7 @@ async fn get_raw_output_result(
     exec(
         params,
         native_program,
+        attached_fds,
         network_sandbox_policy,
         stdout_stream,
         after_spawn,
@@ -802,9 +799,9 @@ fn finalize_exec_result(
                 }));
             }
 
-            if is_likely_sandbox_denied(sandbox_type, &exec_output) {
+            if let Some(denial) = SandboxDenial::detect(sandbox_type, &exec_output) {
                 if capture_policy != ExecCapturePolicy::SensitiveFullBuffer {
-                    record_filesystem_sandbox_violation(sandbox_type, &exec_output);
+                    denial.record();
                 }
                 return Err(CodexErr::Sandbox(SandboxErr::Denied {
                     output: Box::new(exec_output),
@@ -899,6 +896,7 @@ fn aggregate_output(
 async fn exec(
     params: ExecParams,
     native_program: Option<OsString>,
+    attached_fds: Vec<i32>,
     network_sandbox_policy: NetworkSandboxPolicy,
     stdout_stream: Option<StdoutStream>,
     after_spawn: Option<Box<dyn FnOnce() + Send>>,
@@ -933,6 +931,7 @@ async fn exec(
         program: native_program.map_or_else(|| PathBuf::from(program), PathBuf::from),
         args: args.into(),
         arg0: arg0_ref,
+        attached_fds,
         cwd,
         network_sandbox_policy,
         network: None,

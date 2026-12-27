@@ -173,6 +173,7 @@ fn helper() -> Result<()> {
                 stage = Stage::Offer;
                 Message::RuntimeReady {}
             }
+            Message::ClaimVoice { .. } if stage == Stage::Offer => Message::VoiceClaimed {},
             Message::StartTransport {} if stage == Stage::Offer => {
                 stage = Stage::Answer;
                 Message::Offer {
@@ -182,7 +183,7 @@ fn helper() -> Result<()> {
                         .map_err(anyhow::Error::msg)?,
                 }
             }
-            Message::ApplyAnswer { sdp } if stage == Stage::Answer => {
+            Message::ApplyAnswer { sdp, .. } if stage == Stage::Answer => {
                 ensure!(
                     sdp.into_sdp() == "synthetic-answer",
                     "unexpected fixture answer"

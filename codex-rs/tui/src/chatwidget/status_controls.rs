@@ -236,11 +236,12 @@ impl ChatWidget {
                         .find(|preset| preset.model == model)
                         .map(|preset| preset.default_reasoning_effort)
                 });
-        let configured_reasoning_effort = if self.cloud_picker_selection.is_none() {
-            self.config.model_reasoning_effort.clone()
-        } else {
-            None
-        };
+        let configured_reasoning_effort =
+            if self.cloud_picker_selection.is_none() && !self.side_conversation_active() {
+                self.config.model_reasoning_effort.clone()
+            } else {
+                None
+            };
         let reasoning_effort_override = Some(
             self.accepted_reasoning_effort()
                 .or(configured_reasoning_effort)
@@ -257,7 +258,7 @@ impl ChatWidget {
             &self.config,
             model.to_owned(),
             self.confirmed_permissions.as_deref(),
-            self.requires_openai_auth,
+            self.requires_openai_auth && self.quota_source() == Some(RateLimitSource::Account),
             self.thread_id
                 .map(|_| self.config.model_provider_id.as_str()),
             self.remote_connection.as_ref(),
@@ -325,15 +326,13 @@ impl ChatWidget {
         use crate::bottom_pane::StatuslineProviderActions;
 
         let configured_status_line_items = self.configured_status_line_items();
-        let providers = if !self.custom_statusline_enabled() {
-            StatuslineProviderActions::Hidden
-        } else if self.thread_params_mode == crate::ThreadParamsMode::Cloud {
-            StatuslineProviderActions::Choose
-        } else {
+        let providers = if self.custom_statusline_enabled() {
             StatuslineProviderActions::CreateAndChoose {
                 backend: self.model_catalog.backend,
                 thread_id: self.thread_id(),
             }
+        } else {
+            StatuslineProviderActions::Hidden
         };
         let view = StatusLineSetupView::new(
             Some(configured_status_line_items.as_slice()),

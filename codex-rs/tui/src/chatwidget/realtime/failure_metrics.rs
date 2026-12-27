@@ -2,6 +2,7 @@
 //! Each session records at most one cause, while lifecycle phase remains an independent fact.
 
 use super::RealtimeConversationPhase;
+use super::RealtimeEnd;
 use crate::chatwidget::ChatWidget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,9 +23,19 @@ pub(crate) enum RealtimeFailureCause {
     Transport,
     TransportClosed,
     UnknownClose,
+    VoiceInUse,
 }
 
 impl RealtimeFailureCause {
+    pub(super) fn from_close(reason: Option<&str>) -> Option<Self> {
+        match reason {
+            Some("transport_closed") => Some(Self::TransportClosed),
+            Some("error") => Some(Self::Backend),
+            None => Some(Self::UnknownClose),
+            Some(_) => None,
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::AppServerDisconnect => "app_server_disconnect",
@@ -43,6 +54,7 @@ impl RealtimeFailureCause {
             Self::Transport => "transport",
             Self::TransportClosed => "transport_closed",
             Self::UnknownClose => "unknown_close",
+            Self::VoiceInUse => "voice_in_use",
         }
     }
 }
@@ -50,6 +62,7 @@ impl RealtimeFailureCause {
 impl From<codex_realtime_webrtc::ConnectionError> for RealtimeFailureCause {
     fn from(error: codex_realtime_webrtc::ConnectionError) -> Self {
         match error {
+            codex_realtime_webrtc::ConnectionError::VoiceInUse => Self::VoiceInUse,
             codex_realtime_webrtc::ConnectionError::NegotiationTimedOut => {
                 Self::NegotiationTimedOut
             }
@@ -72,6 +85,10 @@ impl ChatWidget {
         if self.realtime_conversation.phase == RealtimeConversationPhase::Inactive
             || self.realtime_conversation.failure_recorded
         {
+            return;
+        }
+        // Terminal events reconcile sleep first; direct local failures honor accepted sleep here.
+        if self.realtime_conversation.end == RealtimeEnd::SystemSleep {
             return;
         }
         self.realtime_conversation.failure_recorded = true;

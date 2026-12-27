@@ -548,6 +548,7 @@ mod diagnostics;
 mod environment_processor;
 mod feedback_doctor_report;
 mod feedback_processor;
+mod feedback_rollout_attachment;
 mod feedback_rollout_history;
 mod feedback_thread_index;
 mod fs_processor;
@@ -618,6 +619,13 @@ use crate::thread_state::ThreadStateManager;
 use token_usage_replay::restored_token_usage_turn_id;
 use token_usage_replay::send_thread_token_usage_update_to_connection;
 
+fn is_chatgpt_mobile_client(name: &str) -> bool {
+    matches!(
+        name,
+        "codex_chatgpt_android_remote" | "codex_chatgpt_ios_remote"
+    )
+}
+
 pub(crate) fn apply_live_thread_settings(
     thread: &mut Thread,
     loaded_thread: &CodexThread,
@@ -644,7 +652,7 @@ fn apply_thread_view_settings(
     environments: Vec<ThreadEnvironment>,
 ) {
     thread.daybreak_program_propagation_enrolled =
-        Some(loaded_thread.daybreak_program_propagation_enrolled());
+        Some(loaded_thread.enabled(Feature::DaybreakProgramPropagation));
     thread.model = Some(model);
     thread.reasoning_effort = reasoning_effort;
     thread.environments = Some(environments);

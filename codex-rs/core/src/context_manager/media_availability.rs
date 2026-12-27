@@ -3,13 +3,10 @@
 use std::collections::HashSet;
 
 use codex_attachment_store::AttachmentStore;
-use codex_context_fragments::AnnotatedContent;
-use codex_context_fragments::set_annotated_content;
-use codex_context_fragments::to_annotated_content;
+use codex_context_fragments::UNAVAILABLE_IMAGE_TEXT;
+use codex_context_fragments::replace_unavailable_message_images;
 use codex_protocol::models::AudioReference;
 use codex_protocol::models::ContentItem;
-use codex_protocol::models::ContentItemKind;
-use codex_protocol::models::ContentItemMetadata;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ImageReference;
 use codex_protocol::models::ResponseItem;
@@ -58,51 +55,17 @@ pub(crate) async fn replace_unresolvable_media_files<'a>(
             _ => {}
         }
     }
-    let mut checks = stream::iter(file_ids)
-        .map(|file_id| async move {
-            let resolvable = store.is_resolvable(&file_id).await;
-            (file_id, resolvable)
-        })
-        .buffer_unordered(MAX_CONCURRENT_FILE_AVAILABILITY_CHECKS);
-    let mut unavailable_file_ids = HashSet::new();
-    while let Some((file_id, resolvable)) = checks.next().await {
-        if !resolvable {
-            unavailable_file_ids.insert(file_id);
-        }
-    }
+    let unavailable_file_ids = unavailable_file_ids(file_ids, store).await;
     if unavailable_file_ids.is_empty() {
         return;
     }
 
     for item in items {
         match item {
-            ResponseItem::Message { content, .. } => {
-                let mut unavailable = Vec::new();
-                for (index, part) in content.iter().enumerate() {
-                    if let ContentItem::InputImage {
-                        image: ImageReference::File { file_id },
-                        ..
-                    } = part
-                        && unavailable_file_ids.contains(file_id)
-                    {
-                        unavailable.push(index);
-                    }
-                }
-                if unavailable.is_empty() {
-                    continue;
-                }
-                let Some(mut content) = to_annotated_content(item) else {
-                    continue;
-                };
-                for index in unavailable {
-                    content[index] = AnnotatedContent::text(
-                        "[image unavailable]",
-                        ContentItemKind("images.unavailable".to_string()),
-                        ContentItemMetadata::harness(),
-                    );
-                }
-                let _ = set_annotated_content(item, content);
-            }
+            ResponseItem::Message { .. } => replace_unavailable_message_images(
+                item,
+                |image| matches!(image, ImageReference::File { file_id } if unavailable_file_ids.contains(file_id)),
+            ),
             ResponseItem::FunctionCallOutput { output, .. }
             | ResponseItem::CustomToolCallOutput { output, .. } => {
                 if let Some(content) = output.content_items_mut() {
@@ -111,7 +74,7 @@ pub(crate) async fn replace_unresolvable_media_files<'a>(
                             FunctionCallOutputContentItem::InputImage {
                                 image: ImageReference::File { file_id },
                                 ..
-                            } => (file_id, "[image unavailable]"),
+                            } => (file_id, UNAVAILABLE_IMAGE_TEXT),
                             FunctionCallOutputContentItem::InputAudio {
                                 audio: AudioReference::File { file_id },
                             } => (
@@ -131,4 +94,32 @@ pub(crate) async fn replace_unresolvable_media_files<'a>(
             _ => {}
         }
     }
+}
+
+/// Checks deduplicated file IDs through the host attachment store in the supplied order.
+pub(crate) fn file_availability_checks<'a>(
+    file_ids: impl Iterator<Item = String> + 'a,
+    store: &'a dyn AttachmentStore,
+) -> impl futures::Stream<Item = (String, bool)> + 'a {
+    stream::iter(file_ids)
+        .map(move |file_id| async move {
+            let resolvable = store.is_resolvable(&file_id).await;
+            (file_id, resolvable)
+        })
+        .buffer_unordered(MAX_CONCURRENT_FILE_AVAILABILITY_CHECKS)
+}
+
+async fn unavailable_file_ids(
+    file_ids: HashSet<String>,
+    store: &dyn AttachmentStore,
+) -> HashSet<String> {
+    let checks = file_availability_checks(file_ids.into_iter(), store);
+    tokio::pin!(checks);
+    let mut unavailable_file_ids = HashSet::new();
+    while let Some((file_id, resolvable)) = checks.next().await {
+        if !resolvable {
+            unavailable_file_ids.insert(file_id);
+        }
+    }
+    unavailable_file_ids
 }

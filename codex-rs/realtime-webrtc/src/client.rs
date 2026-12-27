@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -26,6 +27,7 @@ const RUNTIME_INITIALIZATION_DEADLINE: Duration = Duration::from_secs(/*secs*/ 3
 /// Startup failures eligible for recovery remain distinct from all other failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionError {
+    VoiceInUse,
     NegotiationTimedOut,
     Failed,
     HelperStartup,
@@ -39,6 +41,9 @@ pub enum ConnectionError {
 impl std::fmt::Display for ConnectionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::VoiceInUse => {
+                "timed out waiting for voice in another terminal to stop. Try again."
+            }
             Self::NegotiationTimedOut => "voice negotiation timed out",
             Self::Failed => "voice connection failed",
             Self::HelperStartup => "voice helper could not start",
@@ -128,7 +133,26 @@ impl VoiceHost {
     }
 
     /// Gather an offer in the helper. This establishes neither connectivity nor audio readiness.
-    pub async fn start_transport(mut self) -> Result<(Self, crate::SessionDescription)> {
+    pub async fn start_transport(
+        mut self,
+        lock_path: PathBuf,
+    ) -> Result<(Self, crate::SessionDescription)> {
+        let claim = self
+            .request(
+                Message::ClaimVoice {
+                    lock_path: lock_path.into_os_string(),
+                },
+                DEADLINE,
+            )
+            .await;
+        match claim {
+            Ok(Message::VoiceClaimed {}) => {}
+            Err(error) if error.is::<tokio::time::error::Elapsed>() => {
+                return Err(ConnectionError::VoiceInUse.into());
+            }
+            Ok(_) => anyhow::bail!("unexpected voice claim response"),
+            Err(error) => return Err(error),
+        }
         let response = self
             .request(Message::StartTransport {}, Duration::from_secs(/*secs*/ 20))
             .await?;
@@ -139,12 +163,14 @@ impl VoiceHost {
     }
 
     /// Return only when the peer's ordered event channel has opened.
-    pub async fn apply_answer(mut self, sdp: crate::SessionDescription) -> Result<Self> {
+    pub async fn apply_answer(self, sdp: crate::SessionDescription) -> Result<Self> {
+        self.apply_answer_message(Message::ApplyAnswer { sdp })
+            .await
+    }
+
+    pub(crate) async fn apply_answer_message(mut self, answer: Message) -> Result<Self> {
         let response = self
-            .request(
-                Message::ApplyAnswer { sdp },
-                Duration::from_secs(/*secs*/ 20),
-            )
+            .request(answer, Duration::from_secs(/*secs*/ 20))
             .await?;
         if response == (Message::TransportTimedOut {}) {
             self.process.terminate();

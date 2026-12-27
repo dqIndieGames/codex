@@ -193,7 +193,7 @@ pub(crate) struct MessageProcessor {
 
 #[derive(Debug)]
 pub(crate) struct ConnectionSessionState {
-    disconnect: CancellationToken,
+    pub(crate) disconnect: CancellationToken,
     pub(crate) rpc_gate: Arc<ConnectionRpcGate>,
     pub(crate) origin: crate::transport::ConnectionOrigin,
     pub(crate) mcp_event_streams: McpEventStreams,
@@ -498,7 +498,6 @@ impl MessageProcessor {
         let app_list_shutdown_token = CancellationToken::new();
         let request_serialization_queues = RequestSerializationQueues::default();
         let config_processor = ConfigRequestProcessor::new(
-            outgoing.clone(),
             config_manager.clone(),
             thread_manager.clone(),
             Arc::clone(&model_catalog),
@@ -561,6 +560,7 @@ impl MessageProcessor {
             auth_manager.clone(),
             Arc::clone(&thread_manager),
             Arc::clone(&config),
+            config_manager.clone(),
             feedback,
             log_db.clone(),
             state_db.clone(),
@@ -1330,11 +1330,11 @@ impl MessageProcessor {
             ClientRequest::ConfigBatchWrite { params, .. } => {
                 self.config_processor.batch_write(params).await.map(Some)
             }
-            ClientRequest::ExperimentalFeatureEnablementSet { params, .. } => {
-                self.config_processor
-                    .experimental_feature_enablement_set(request_id.clone(), params)
-                    .await
-            }
+            ClientRequest::ExperimentalFeatureEnablementSet { params, .. } => self
+                .config_processor
+                .set_experimental_feature_enablement(params)
+                .await
+                .map(|response| Some(response.into())),
             ClientRequest::RemoteControlEnable { params, .. } => self
                 .remote_control_processor
                 .enable(
@@ -1798,6 +1798,9 @@ impl MessageProcessor {
             ClientRequest::ThreadItemsRead { params, .. } => {
                 self.thread_processor.thread_items_read(params).await
             }
+            ClientRequest::ThreadImageRead { params, .. } => {
+                self.thread_processor.thread_image_read(params).await
+            }
             ClientRequest::ThreadShellCommand { params, .. } => {
                 self.thread_processor
                     .thread_shell_command(&request_id, params)
@@ -1943,7 +1946,9 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::TurnSteer { params, .. } => {
-                self.turn_processor.turn_steer(&request_id, params).await
+                self.turn_processor
+                    .turn_steer(&request_id, params, &self.thread_processor.background_tasks)
+                    .await
             }
             ClientRequest::TurnSettingsUpdate { params, .. } => {
                 self.turn_processor
@@ -1956,9 +1961,8 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::ThreadRealtimeStart { params, .. } => {
-                let sideband_base_url = None;
                 self.turn_processor
-                    .thread_realtime_start(&request_id, params, sideband_base_url)
+                    .thread_realtime_start(&request_id, params)
                     .await
             }
             ClientRequest::ThreadRealtimeAppendAudio { params, .. } => {
@@ -2087,6 +2091,11 @@ impl MessageProcessor {
                     .await
                     .map(|response| Some(response.into()))
             }
+            ClientRequest::AccountSessionsAdd { params, .. } => self
+                .account_processor
+                .add_account_session(params)
+                .await
+                .map(|response| Some(response.into())),
             ClientRequest::AccountSessionsList { params, .. } => self
                 .account_processor
                 .list_account_sessions(params)
@@ -2104,6 +2113,9 @@ impl MessageProcessor {
             }
             ClientRequest::CancelLoginAccount { params, .. } => {
                 self.account_processor.cancel_login_account(params).await
+            }
+            ClientRequest::Local3WorkspaceStatus { .. } => {
+                self.account_processor.local3_workspace_status().await
             }
             ClientRequest::GetAccount { params, .. } => {
                 self.account_processor.get_account(params).await
@@ -2137,6 +2149,11 @@ impl MessageProcessor {
             ClientRequest::GetWorkspaceMessages { .. } => {
                 self.account_processor.get_workspace_messages().await
             }
+            ClientRequest::DismissOrganizationMessage { params, .. } => {
+                self.account_processor
+                    .dismiss_organization_message(params)
+                    .await
+            }
             ClientRequest::SendAddCreditsNudgeEmail { params, .. } => {
                 self.account_processor
                     .send_add_credits_nudge_email(params)
@@ -2147,7 +2164,7 @@ impl MessageProcessor {
             }
             ClientRequest::FuzzyFileSearch { params, .. } => self
                 .search_processor
-                .fuzzy_file_search(params)
+                .fuzzy_file_search(params, &session.disconnect)
                 .await
                 .map(|response| Some(response.into())),
             ClientRequest::FuzzyFileSearchSessionStart { params, .. } => self

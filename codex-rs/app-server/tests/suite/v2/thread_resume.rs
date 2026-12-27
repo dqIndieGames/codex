@@ -20,6 +20,7 @@ use app_test_support::to_response;
 use app_test_support::write_chatgpt_auth;
 use chrono::Utc;
 use codex_app_server_protocol::ActivePermissionProfile;
+use codex_app_server_protocol::AgentMessageDeltaNotification;
 use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ClientInfo;
@@ -55,7 +56,6 @@ use codex_app_server_protocol::ThreadGoalGetParams;
 use codex_app_server_protocol::ThreadGoalGetResponse;
 use codex_app_server_protocol::ThreadGoalSetResponse;
 use codex_app_server_protocol::ThreadGoalStatus;
-use codex_app_server_protocol::ThreadGoalUpdatedNotification;
 use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadListResponse;
@@ -95,7 +95,9 @@ use codex_core::ARCHIVED_SESSIONS_SUBDIR;
 use codex_core::test_support::all_model_presets;
 use codex_exec_server::LOCAL_ENVIRONMENT_ID;
 use codex_features::Feature;
+use codex_login::AuthKeyringBackendKind;
 use codex_login::REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR;
+use codex_login::login_with_api_key;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
@@ -129,6 +131,9 @@ use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnStartedEvent;
 use codex_protocol::turn_input::CyberAccessProgram as ProtocolCyberAccessProgram;
+use codex_protocol::turn_input::CyberAccessProgram::DaybreakBlue;
+use codex_protocol::turn_input::CyberAccessProgram::DaybreakRed;
+use codex_protocol::turn_input::CyberAccessProgram::Standard;
 use codex_protocol::user_input::ByteRange;
 use codex_protocol::user_input::TextElement;
 use codex_rollout::CompactedItem;
@@ -154,6 +159,7 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use test_case::test_case;
@@ -185,16 +191,40 @@ const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 #[cfg(not(windows))]
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-#[test_case(true; "enrolled")]
-#[test_case(false; "opted out")]
+enum GoalThread {
+    Live,
+    Updated,
+    Resumed,
+    ResumedApiKey,
+    SwitchedAccount,
+}
+
+#[test_case(true, GoalThread::Updated, Some(&[Standard, DaybreakBlue]), Some(true), Some(Standard); "live thread")]
+#[test_case(true, GoalThread::Resumed, Some(&[Standard, DaybreakBlue]), Some(false), Some(Standard); "resumed thread")]
+#[test_case(true, GoalThread::ResumedApiKey, Some(&[Standard, DaybreakBlue]), Some(false), Some(Standard); "resumed API key thread")]
+#[test_case(true, GoalThread::SwitchedAccount, Some(&[Standard, DaybreakBlue]), Some(true), Some(Standard); "saved off after an account switch")]
+#[test_case(false, GoalThread::Live, Some(&[Standard]), Some(true), None; "propagation disabled")]
+#[test_case(true, GoalThread::Live, Some(&[DaybreakRed]), Some(false), Some(DaybreakRed); "required Daybreak with saved off")]
+#[test_case(true, GoalThread::Live, Some(&[DaybreakRed]), None, Some(DaybreakRed); "required Daybreak with no saved choice")]
+#[test_case(true, GoalThread::Live, Some(&[Standard]), Some(true), Some(Standard); "saved on with a Standard-only model")]
+#[test_case(true, GoalThread::Live, Some(&[]), Some(false), Some(Standard); "saved off with empty metadata")]
+#[test_case(true, GoalThread::Live, Some(&[]), Some(true), None; "saved on with empty metadata")]
+#[test_case(true, GoalThread::Live, Some(&[]), None, None; "unset with empty metadata")]
+#[test_case(true, GoalThread::Live, None, Some(false), Some(Standard); "saved off with missing metadata")]
 #[tokio::test]
-async fn external_goal_daybreak_respects_thread_enrollment(enrolled: bool) -> Result<()> {
+async fn external_goal_uses_current_daybreak_setting(
+    propagation: bool,
+    scenario: GoalThread,
+    programs: Option<&[ProtocolCyberAccessProgram]>,
+    initial_choice: Option<bool>,
+    expected: Option<ProtocolCyberAccessProgram>,
+) -> Result<()> {
     let server = responses::start_sse_server().await;
     let response = responses::mount_sse_once(
         &server,
         responses::sse(vec![
-            responses::ev_response_created("new-goal"),
-            responses::ev_completed_with_tokens("new-goal", /*total_tokens*/ 100),
+            responses::ev_response_created("goal"),
+            responses::ev_completed_with_tokens("goal", /*total_tokens*/ 100),
         ]),
     )
     .await;
@@ -206,8 +236,8 @@ async fn external_goal_daybreak_respects_thread_enrollment(enrolled: bool) -> Re
         .iter_mut()
         .find(|model| model.slug == "gpt-5.5")
         .expect("bundled test model");
-    model.available_access_programs = Some(ModelAccessPrograms {
-        cyber: vec![ProtocolCyberAccessProgram::Standard],
+    model.available_access_programs = programs.map(|programs| ModelAccessPrograms {
+        cyber: programs.to_vec(),
         daybreak_availability: Default::default(),
     });
     std::fs::write(&catalog_path, serde_json::to_vec(&catalog)?)?;
@@ -223,35 +253,84 @@ model_catalog_json = {}
 
 [features]
 goals = true
-daybreak_program_propagation = true
+daybreak_program_propagation = {propagation}
 enable_request_compression = false
 "#,
             server.uri(),
             serde_json::to_string(&catalog_path)?,
         ),
     )?;
-    write_chatgpt_auth(
-        home.path(),
-        ChatGptAuthFixture::new("chatgpt-test-token").plan_type("pro"),
-        AuthCredentialsStoreMode::File,
-    )?;
-    let mut app = TestAppServer::builder()
-        .with_codex_home(home.path())
-        .without_managed_config()
-        .build_initialized()
-        .await?;
+    let login = |account: &str| {
+        write_chatgpt_auth(
+            home.path(),
+            ChatGptAuthFixture::new("chatgpt-test-token")
+                .plan_type("pro")
+                .chatgpt_account_id(account)
+                .account_id(account),
+            AuthCredentialsStoreMode::File,
+        )
+    };
+    if matches!(scenario, GoalThread::ResumedApiKey) {
+        login_with_api_key(
+            home.path(),
+            "test-key",
+            AuthCredentialsStoreMode::File,
+            AuthKeyringBackendKind::default(),
+        )?;
+    } else {
+        login("account-a")?;
+    }
+    let start = || {
+        TestAppServer::builder()
+            .with_codex_home(home.path())
+            .without_managed_config()
+            .build_initialized()
+    };
+    let mut app = start().await?;
     let thread = app
         .start_thread(ThreadStartParams {
-            daybreak_enabled: Some(true),
-            daybreak_program_propagation_enrolled: Some(enrolled),
+            daybreak_enabled: initial_choice,
+            daybreak_program_propagation_enrolled: Some(false),
             ..Default::default()
         })
         .await?
         .thread;
-    assert_eq!(thread.daybreak_program_propagation_enrolled, Some(enrolled));
+    assert_eq!(
+        thread.daybreak_program_propagation_enrolled,
+        Some(propagation)
+    );
 
-    for resume in [false, true] {
-        let goal_params = if resume {
+    let mut goal_params =
+        json!({"threadId": thread.id, "objective": "Original goal", "tokenBudget": 100});
+    if !matches!(scenario, GoalThread::Live) {
+        // A paused goal materializes the thread before a preference change or restart.
+        goal_params["status"] = json!("paused");
+        let request = app
+            .send_raw_request("thread/goal/set", Some(goal_params))
+            .await?;
+        let _: ThreadGoalSetResponse =
+            timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
+        if !matches!(scenario, GoalThread::Updated) {
+            assert!(app.shutdown_gracefully().await?.success());
+            if matches!(scenario, GoalThread::SwitchedAccount) {
+                login("account-b")?;
+            }
+            app = start().await?;
+            let request = app
+                .send_thread_resume_request(ThreadResumeParams {
+                    thread_id: thread.id.clone(),
+                    ..Default::default()
+                })
+                .await?;
+            let resumed: ThreadResumeResponse =
+                timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
+            assert_eq!(
+                resumed.thread.daybreak_program_propagation_enrolled,
+                Some(propagation)
+            );
+            assert_eq!(resumed.thread.daybreak_enabled, initial_choice);
+        }
+        if matches!(scenario, GoalThread::Updated | GoalThread::SwitchedAccount) {
             let request = app
                 .send_thread_metadata_update_request(ThreadMetadataUpdateParams {
                     thread_id: thread.id.clone(),
@@ -263,76 +342,33 @@ enable_request_compression = false
             let update: ThreadMetadataUpdateResponse =
                 timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
             assert_eq!(update.thread.daybreak_enabled, Some(false));
-            json!({"threadId": thread.id, "status": "active"})
-        } else {
-            json!({"threadId": thread.id, "objective": "Original goal", "tokenBudget": 100})
-        };
-        let request = app
-            .send_raw_request("thread/goal/set", Some(goal_params))
-            .await?;
-        let goal: ThreadGoalSetResponse =
-            timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
-        assert_eq!(goal.goal.objective, "Original goal");
-        let completed: TurnCompletedNotification = timeout(
-            DEFAULT_READ_TIMEOUT,
-            app.read_notification("turn/completed"),
-        )
-        .await??;
-        if !enrolled {
-            assert_eq!(completed.turn.status, TurnStatus::Completed);
-            assert_eq!(
-                response.single_request().body_json().get("access_programs"),
-                None
-            );
-            app.shutdown_gracefully().await?;
-            return Ok(());
         }
-        assert_eq!(completed.turn.status, TurnStatus::Failed);
-        assert_eq!(
-            completed
-                .turn
-                .error
-                .expect("unsupported Daybreak model")
-                .message,
-            "Model gpt-5.5 does not advertise Daybreak support. Turn Daybreak off and start a new Goal to apply the change, or choose a compatible model."
-        );
-        timeout(DEFAULT_READ_TIMEOUT, async {
-            loop {
-                let update: ThreadGoalUpdatedNotification =
-                    app.read_notification("thread/goal/updated").await?;
-                if update.goal.status == ThreadGoalStatus::Blocked {
-                    return Ok::<_, anyhow::Error>(());
-                }
-            }
-        })
-        .await??;
-        assert!(response.requests().is_empty());
+        goal_params = json!({"threadId": thread.id, "status": "active"});
     }
-
     let request = app
-        .send_raw_request("thread/goal/clear", Some(json!({"threadId": thread.id})))
+        .send_raw_request("thread/goal/set", Some(goal_params))
         .await?;
-    let clear: ThreadGoalClearResponse =
+    let goal: ThreadGoalSetResponse =
         timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
-    assert!(clear.cleared);
-    let request = app
-        .send_raw_request(
-            "thread/goal/set",
-            Some(json!({"threadId": thread.id, "objective": "New goal", "tokenBudget": 100})),
-        )
-        .await?;
-    let _: ThreadGoalSetResponse =
-        timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
+    assert_eq!(goal.goal.objective, "Original goal");
     let completed: TurnCompletedNotification = timeout(
         DEFAULT_READ_TIMEOUT,
         app.read_notification("turn/completed"),
     )
     .await??;
     assert_eq!(completed.turn.status, TurnStatus::Completed);
+    let emitted = response.single_request();
+    if matches!(scenario, GoalThread::SwitchedAccount) {
+        assert_eq!(
+            emitted.header("chatgpt-account-id").as_deref(),
+            Some("account-b")
+        );
+    }
     assert_eq!(
-        response.single_request().body_json()["access_programs"],
-        json!({"cyber": "standard"})
+        emitted.body_json().get("access_programs"),
+        expected.map(|program| json!({"cyber": program})).as_ref()
     );
+
     app.shutdown_gracefully().await?;
     Ok(())
 }
@@ -2100,25 +2136,33 @@ async fn thread_resume_restores_collaboration_mode_from_legacy_turn_context() ->
     Ok(())
 }
 
+#[test_case(r#"extends = ":workspace""#; "active")]
+#[test_case(
+    r#"filesystem = { ":root" = "write", ":tmpdir" = "read" }"#;
+    "constrained to read-only"
+)]
 #[tokio::test]
-async fn cold_resume_reresolves_persisted_active_permission_profile() -> Result<()> {
+async fn cold_resume_reresolves_persisted_active_permission_profile(profile: &str) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     for history_mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
         let codex_home = TempDir::new()?;
         let previous_workspace_root = TempDir::new()?;
         let profile_workspace = TempDir::new()?;
-        write_dev_permission_config(&server.uri(), codex_home.path(), ":workspace")?;
         let profile_root = serde_json::to_string(profile_workspace.path())?;
-        writeln!(
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(codex_home.path().join("config.toml"))?,
-            "\n[permissions.dev.workspace_roots]\n{profile_root} = true"
+        MockResponsesConfig::new(&server.uri())
+            .with_approval_policy("on-request")
+            .with_root_config(r#"default_permissions = ":workspace""#)
+            .with_extra_config(&format!(
+                "[permissions.dev]\n{profile}\n[permissions.dev.workspace_roots]\n{profile_root} = true"
+            ))
+            .write(codex_home.path())?;
+        std::fs::write(
+            codex_home.path().join("requirements.toml"),
+            r#"allowed_sandbox_modes = ["read-only", "workspace-write"]"#,
         )?;
         let thread_id = {
             let mut mcp = TestAppServer::builder()
                 .with_codex_home(codex_home.path())
-                .without_managed_config()
                 .build_initialized()
                 .await?;
             let thread_id = materialize_dev_permission_thread(&mut mcp, history_mode).await?;
@@ -3283,7 +3327,7 @@ async fn thread_resume_redacts_payloads_for_chatgpt_remote_clients() -> Result<(
                 if matches!(
                     &item.image,
                     GeneratedImageRef::Inline { result }
-                        if result == "base64-image-result"
+                        if result.as_ref() == "base64-image-result"
                 )
                     && item.revised_prompt.as_deref() == Some("secret revised prompt")
         )),
@@ -3394,7 +3438,7 @@ fn append_resume_redaction_history(
             status: "completed".to_string(),
             revised_prompt: Some("secret revised prompt".to_string()),
             image: GeneratedImageRef::Inline {
-                result: "base64-image-result".to_string(),
+                result: Arc::from("base64-image-result"),
             },
             transparent_background: None,
             failure: None,
@@ -4134,15 +4178,6 @@ async fn thread_goal_set_edits_objective_without_resetting_usage() -> Result<()>
 
 #[tokio::test]
 async fn thread_goal_keeps_original_root_until_external_objective_edit() -> Result<()> {
-    check_thread_goal_continuation_program(/*enrolled*/ true).await
-}
-
-#[tokio::test]
-async fn thread_goal_continuation_respects_daybreak_opt_out() -> Result<()> {
-    check_thread_goal_continuation_program(/*enrolled*/ false).await
-}
-
-async fn check_thread_goal_continuation_program(enrolled: bool) -> Result<()> {
     let (release_original_turn, original_turn_gate) = oneshot::channel();
     let (release_edited_turn, edited_turn_gate) = oneshot::channel();
     let (server, _response_completions) = start_streaming_sse_server(vec![
@@ -4219,14 +4254,7 @@ enable_request_compression = false
         .without_managed_config()
         .build_initialized()
         .await?;
-    let thread = mcp
-        .start_thread(ThreadStartParams {
-            daybreak_program_propagation_enrolled: Some(enrolled),
-            ..Default::default()
-        })
-        .await?
-        .thread;
-    assert_eq!(thread.daybreak_program_propagation_enrolled, Some(enrolled));
+    let thread = mcp.start_thread(ThreadStartParams::default()).await?.thread;
 
     let start_id = mcp
         .send_turn_start_request(TurnStartParams {
@@ -4362,8 +4390,8 @@ enable_request_compression = false
 
     let requests = server.requests().await;
     assert_eq!(requests.len(), 9);
-    // Explicit requests retain their program regardless of enrollment; automatic goal turns
-    // propagate it only for enrolled threads, including after an objective edit.
+    // The explicit program belongs to the original turn. With no saved thread
+    // preference, subsequent automatic goal turns leave the program unset.
     let programs = requests
         .iter()
         .map(|request| {
@@ -4371,7 +4399,6 @@ enable_request_compression = false
             Ok(body["access_programs"]["cyber"].as_str().map(str::to_owned))
         })
         .collect::<Result<Vec<_>>>()?;
-    let continuation_program = enrolled.then_some("daybreak_blue");
     assert_eq!(
         programs.iter().map(Option::as_deref).collect::<Vec<_>>(),
         [
@@ -4379,10 +4406,10 @@ enable_request_compression = false
             Some("daybreak_blue"),
             Some("daybreak_blue"),
             None,
-            continuation_program,
-            continuation_program,
-            continuation_program,
-            continuation_program,
+            None,
+            None,
+            None,
+            None,
             None,
         ]
     );
@@ -4832,6 +4859,7 @@ async fn cold_paginated_resume_restores_usage_without_loading_turns(compacted: b
     let turns_id = app_server
         .send_thread_turns_list_request(ThreadTurnsListParams {
             thread_id: thread.id,
+            defer_images: false,
             cursor: None,
             limit: Some(1),
             sort_direction: Some(SortDirection::Desc),
@@ -4958,6 +4986,7 @@ async fn cold_paginated_resume_omits_usage_when_its_turn_is_ambiguous(
     let turns_id = app_server
         .send_thread_turns_list_request(ThreadTurnsListParams {
             thread_id: thread.id,
+            defer_images: false,
             cursor: None,
             limit: Some(1),
             sort_direction: Some(SortDirection::Desc),
@@ -5077,6 +5106,7 @@ async fn thread_resume_token_usage_replay_ignores_stale_interrupted_tail_turn() 
             "timestamp": meta_rfc3339,
             "type": "event_msg",
             "payload": serde_json::to_value(EventMsg::AgentMessage(AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: "Still running".to_string(),
                 phase: None,
@@ -5169,6 +5199,7 @@ async fn thread_resume_token_usage_replay_can_belong_to_interrupted_turn() -> Re
             "timestamp": meta_rfc3339,
             "type": "event_msg",
             "payload": serde_json::to_value(EventMsg::AgentMessage(AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: "Interrupted after usage".to_string(),
                 phase: None,
@@ -5494,6 +5525,7 @@ async fn thread_resume_and_read_interrupt_incomplete_rollout_turn_when_thread_is
             "timestamp": meta_rfc3339,
             "type": "event_msg",
             "payload": serde_json::to_value(EventMsg::AgentMessage(AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: "Still running".to_string(),
                 phase: None,
@@ -5993,6 +6025,7 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
                     responses::ev_message_item_added("progress", ""),
                     responses::ev_assistant_message("progress", "Checking"),
                     responses::ev_message_item_added("msg-2", ""),
+                    responses::ev_output_text_delta("Still working"),
                 ]),
             },
             StreamingSseChunk {
@@ -6006,7 +6039,9 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
     ])
     .await;
     let codex_home = TempDir::new()?;
-    mock_responses_config(server.uri()).write(codex_home.path())?;
+    mock_responses_config(server.uri())
+        .enable_feature(Feature::OmitAppServerNotificationMedia)
+        .write(codex_home.path())?;
 
     let mut primary = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -6043,14 +6078,23 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
     .await??;
     primary.clear_message_buffer();
 
+    let image = UserInput::Image {
+        image: codex_app_server_protocol::ImageReference::File {
+            file_id: "file_123".to_string(),
+        },
+        detail: None,
+    };
     let running_turn_id = primary
         .send_turn_start_request(TurnStartParams {
             thread_id: thread.id.clone(),
             client_user_message_id: None,
-            input: vec![UserInput::Text {
-                text: "keep running".to_string(),
-                text_elements: Vec::new(),
-            }],
+            input: vec![
+                UserInput::Text {
+                    text: "keep running".to_string(),
+                    text_elements: Vec::new(),
+                },
+                image.clone(),
+            ],
             ..Default::default()
         })
         .await?;
@@ -6077,7 +6121,33 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
         assert_eq!(completed.turn_id, running_turn.id);
         live_items.push(completed.item);
     }
-    let summary_items = [live_items[0].clone(), live_items[2].clone()];
+    primary.clear_message_buffer();
+    let original_start: ItemStartedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_notification("item/started"),
+    )
+    .await??;
+    assert_eq!(original_start.item.id(), "msg-2");
+    let live_delta: AgentMessageDeltaNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_notification("item/agentMessage/delta"),
+    )
+    .await??;
+    assert_eq!(live_delta.delta, "Still working");
+    let mut in_progress_item = original_start.item;
+    let ThreadItemPayload::AgentMessage { text, .. } = &mut in_progress_item.payload else {
+        panic!("expected an agent message");
+    };
+    text.push_str(&live_delta.delta);
+    // Only notifications omit media. Resume history retains the original input.
+    let ThreadItemPayload::UserMessage { content, .. } = &mut live_items[0].payload else {
+        panic!("expected user message");
+    };
+    assert!(matches!(content.as_slice(), [UserInput::Text { .. }]));
+    content.push(image);
+    let summary_items = [live_items[0].clone(), in_progress_item.clone()];
+    let mut full_live_items = live_items.clone();
+    full_live_items.push(in_progress_item);
 
     let resume_id = primary
         .send_thread_resume_request(ThreadResumeParams {
@@ -6117,6 +6187,35 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
         primary.read_stream_until_notification_message("thread/tokenUsage/updated"),
     )
     .await??;
+    primary.clear_message_buffer();
+
+    let replay_resume_id = primary
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread.id.clone(),
+            exclude_turns: true,
+            initial_turns_page: Some(ThreadResumeInitialTurnsPageParams {
+                limit: Some(1),
+                sort_direction: Some(SortDirection::Desc),
+                items_view: Some(TurnItemsView::NotLoaded),
+            }),
+            ..Default::default()
+        })
+        .await?;
+    let _: ThreadResumeResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_response(replay_resume_id),
+    )
+    .await??;
+    let replayed_start: ItemStartedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_notification("item/started"),
+    )
+    .await??;
+    assert!(matches!(
+        replayed_start.item.payload,
+        ThreadItemPayload::AgentMessage { id, text, .. }
+            if id == "msg-2" && text == "Still working"
+    ));
 
     let metadata_resume_id = primary
         .send_thread_resume_request(ThreadResumeParams {
@@ -6177,7 +6276,7 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
         );
         let page_turn = &page.data[0];
         let expected = if page_turn.items_view == TurnItemsView::Full {
-            live_items.as_slice()
+            full_live_items.as_slice()
         } else {
             &summary_items
         };
@@ -6194,7 +6293,7 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
             let full_turn = resumed.thread.turns.last().expect("full active turn");
             assert_eq!(full_turn.id, running_turn.id);
             assert_eq!(full_turn.items_view, TurnItemsView::Full);
-            assert_eq!(full_turn.items, live_items);
+            assert_eq!(full_turn.items, full_live_items);
         }
     }
 

@@ -1,6 +1,7 @@
 //! Shared fixture with a larger transcript message cap and fallback limits elsewhere.
 
 use codex_guardian_context as context;
+pub use codex_guardian_v3::route_pending_history;
 
 pub fn elastic_budget_config() -> context::ElasticBudgetConfig {
     const MESSAGE_ENTRY_TOKENS: usize = 4_000;
@@ -17,7 +18,7 @@ pub fn elastic_budget_config() -> context::ElasticBudgetConfig {
     config
 }
 
-pub fn async_elastic_sections_toml() -> String {
+pub fn elastic_sections_toml() -> String {
     let sections = toml::Value::try_from(elastic_budget_config().sections).expect("encode limits");
-    format!("async_elastic_sections = {sections}")
+    format!("sync_elastic_sections = {sections}")
 }

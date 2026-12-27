@@ -32,6 +32,7 @@ use crate::tools::handlers::multi_agents_v2::SendMessageHandler as SendMessageHa
 use crate::tools::handlers::multi_agents_v2::SpawnAgentHandler as SpawnAgentHandlerV2;
 use crate::tools::handlers::multi_agents_v2::WaitAgentHandler as WaitAgentHandlerV2;
 use crate::turn_diff_tracker::TurnDiffTracker;
+use codex_code_mode::CodeModeToolResult;
 use codex_extension_api::empty_extension_registry;
 use codex_features::Feature;
 use codex_history::InitialHistory;
@@ -118,7 +119,6 @@ fn invocation(
     ToolInvocation {
         session,
         step_context,
-        turn,
         cancellation_token: CancellationToken::new(),
         tracker: Arc::new(Mutex::new(TurnDiffTracker::default())),
         call_id: "call-1".into(),
@@ -286,6 +286,34 @@ async fn spawn_agent_rejects_empty_message() {
     assert_eq!(
         err,
         FunctionCallError::RespondToModel("Empty message can't be sent to an agent".to_string())
+    );
+}
+
+#[tokio::test]
+async fn spawn_agent_rejects_local_attachments_with_multiple_selected_environments() {
+    let (session, mut turn) = make_session_and_context().await;
+    let environments = &mut turn.initial_environments.environments;
+    let mut selection = environments[0].selection().clone();
+    selection.environment_id = "other".to_string();
+    environments.push(TurnEnvironmentState::Failed {
+        selection,
+        required_skills: Vec::new(),
+        error: "offline".to_string(),
+    });
+    let invocation = invocation(
+        Arc::new(session),
+        Arc::new(turn),
+        "spawn_agent",
+        function_payload(json!({"items": [{"type": "local_audio", "path": "clip.wav"}]})),
+    );
+    let Err(err) = SpawnAgentHandler::default().handle(invocation).await else {
+        panic!("ambiguous attachment should be rejected");
+    };
+    assert_eq!(
+        err,
+        FunctionCallError::RespondToModel(
+            "Local attachments require exactly one selected environment.".to_string()
+        )
     );
 }
 
@@ -1558,7 +1586,14 @@ async fn multi_agent_v2_list_agents_returns_completed_status() {
         ))
         .await
         .expect("list_agents should succeed");
+    let code_mode_result = output.code_mode_result(&function_payload(json!({})));
     let (content, success) = expect_text_output(output);
+    assert_eq!(
+        code_mode_result,
+        CodeModeToolResult::Json(
+            serde_json::from_str(&content).expect("list_agents result should be json")
+        )
+    );
     let result: ListAgentsResult =
         serde_json::from_str(&content).expect("list_agents result should be json");
 

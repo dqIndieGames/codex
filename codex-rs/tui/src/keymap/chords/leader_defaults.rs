@@ -7,7 +7,7 @@ use super::KeymapActionId;
 use super::KeymapContext;
 use super::MAX_LEADER_CHORD_BINDINGS;
 use super::RuntimeChordBinding;
-use super::RuntimeKeymap;
+use super::RuntimeKeymapData;
 use super::normalize_chord_binding;
 use super::runtime_action_bindings;
 use codex_config::types::TuiKeymap;
@@ -15,7 +15,7 @@ use crossterm::event::KeyCode;
 
 pub(in crate::keymap) fn register(
     keymap: &TuiKeymap,
-    resolved: &mut RuntimeKeymap,
+    resolved: &mut RuntimeKeymapData,
     workspace: bool,
 ) {
     let mut remaining = MAX_LEADER_CHORD_BINDINGS.saturating_sub(
@@ -59,6 +59,7 @@ pub(in crate::keymap) fn register(
         (Pager, "mark_markdown", Char('v'), "v"),
         (Global, "choose_cloud_environment", Char('e'), "e"),
         (Global, "open_agents", Char('a'), "a"),
+        (Global, "hide_all_sidebars", Char('o'), "o"),
     ] {
         if remaining == 0 {
             break;
@@ -85,6 +86,10 @@ pub(in crate::keymap) fn register(
                 },
                 spec: format!("leader {spec}"),
             };
+            // An implicit shortcut must not invalidate an existing leader.
+            if binding.conflicts_with_workspace_shortcut() {
+                continue;
+            }
             if !resolved.chords.bindings.iter().any(|existing| {
                 binding.overlaps(existing.action) && existing.chord == binding.chord
             }) && !runtime_action_bindings(resolved)

@@ -213,7 +213,11 @@ fn unavailable_thread_dispatches_recovery_and_local_commands() {
             ),
             InputResult::Command(command),
         );
-        assert_eq!(composer.current_text(), "");
+        let draft = match command {
+            SlashCommand::New | SlashCommand::Resume => format!("/{}", command.command()),
+            _ => String::new(),
+        };
+        assert_eq!(composer.current_text(), draft);
         if command == SlashCommand::Status {
             composer.handle_restricted_key(
                 KeyCode::F(7).into(),
@@ -284,7 +288,7 @@ fn unavailable_thread_accepts_highlighted_recovery_completion() {
             .handle_restricted_key(KeyCode::Down.into(), RestrictedInputMode::UnavailableThread);
     }
     let key = KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL | KeyModifiers::ALT);
-    composer.submit_keys = vec![key_hint::KeyBinding::from_event(key)];
+    composer.keymap.composer.submit = vec![key_hint::KeyBinding::from_event(key)];
     assert_eq!(
         composer.handle_restricted_key(key, RestrictedInputMode::UnavailableThread),
         InputResult::Command(SlashCommand::MultiAgents),
@@ -494,7 +498,7 @@ fn unavailable_thread_dispatches_inline_commands_with_configured_submit_key() {
     ] {
         let (mut composer, _) = new_test_composer();
         let key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
-        composer.submit_keys = vec![key_hint::ctrl(KeyCode::Char('s'))];
+        composer.keymap.composer.submit = vec![key_hint::ctrl(KeyCode::Char('s'))];
         composer.set_text_content(text.into(), Vec::new(), Vec::new());
         assert_eq!(
             composer.handle_restricted_key(
@@ -615,9 +619,9 @@ fn disconnected_completion_checks_the_full_command_and_task_state() {
     composer.handle_paste("/config".into());
     assert_eq!(
         composer.handle_restricted_key(KeyCode::Enter.into(), mode),
-        InputResult::None
+        InputResult::Command(SlashCommand::Config)
     );
-    assert_eq!(composer.current_text(), "/config");
+    assert_eq!(composer.current_text(), "");
 }
 
 #[test]

@@ -6,6 +6,9 @@ use crate::client::ModelClientSession;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::util::fixed_retry_delay;
+use chrono::DurationRound;
+use chrono::TimeDelta;
+use chrono::Utc;
 use codex_analytics::CompactionPhase;
 use crate::session::step_context::StepContext;
 use codex_client::RetryOperation;
@@ -17,12 +20,38 @@ use tracing::debug;
 const ROUTE_RECOVERY_RETRY_THRESHOLD: u64 = 3;
 /// Consecutive failed WebSocket attempts of one request before the session locks onto HTTP.
 const WEBSOCKET_HTTP_FALLBACK_THRESHOLD: u64 = 3;
+use codex_protocol::protocol::ErrorEvent;
+use http::StatusCode;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ResponsesStreamRequest {
     Sampling,
 LocalCompaction(CompactionPhase),
 RemoteCompactionV2(CompactionPhase),
+}
+
+pub(crate) fn terminal_error_event(err: &CodexErr, message_prefix: Option<String>) -> ErrorEvent {
+    let mut error_event = err.to_error_event(message_prefix);
+    if let CodexErrorDetails::RetryLimit(limit) = err.details()
+        && limit.status == StatusCode::TOO_MANY_REQUESTS
+    {
+        // This message is replayed on resume, so keep the deadline independent of display time.
+        if let Some(delay) = err.server_retry_delay().filter(|delay| !delay.is_zero())
+            && let Ok(delay) = TimeDelta::from_std(delay)
+            && let Some(deadline) = Utc::now().checked_add_signed(delay)
+            && let Ok(deadline) = deadline.duration_round_up(TimeDelta::seconds(1))
+        {
+            let retry_at = deadline.format("%Y-%m-%d %H:%M:%S UTC");
+            error_event
+                .message
+                .push_str(&format!(". Try again at {retry_at}."));
+        } else {
+            error_event.message.push_str(
+                ". Try again later. If this keeps happening, check your provider's rate limits.",
+            );
+        }
+    }
+    error_event
 }
 
 /// 本地结算或预算失败不能靠重发修复；远端请求错误仍按 local3 重试规则处理。

@@ -23,10 +23,11 @@ pub(super) struct PendingInputPreview {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct InputQueueState {
+    pub(super) workspace_pending: Option<super::input_submission::PendingWorkspaceSend>,
     /// Client IDs still in the widget's app mailbox, in submission order.
     pub(super) awaiting_dispatch: Vec<(String, super::user_messages::DispatchReceipt)>,
     /// The visible draft confirmed during startup, awaiting the protected-input handoff.
-    pub(super) startup_submission: Option<crate::bottom_pane::ComposerDraftSnapshot>,
+    pub(super) startup_submission: Option<super::startup_submission::StartupSubmission>,
     /// User inputs queued while a turn is in progress.
     pub(super) queued_user_messages: VecDeque<QueuedUserMessage>,
     /// History records for queued user messages. Slash commands such as `/goal`
@@ -53,6 +54,9 @@ pub(super) struct InputQueueState {
     /// fresh user turn instead of restoring them into the composer.
     pub(super) submit_pending_steers_after_interrupt: bool,
     pub(super) suppress_queue_autosend: bool,
+    /// Don't let a queued command replace a picker opened during a turn.
+    pub(super) wait_for_picker: bool,
+    pub(super) picker_handoff: std::sync::Weak<()>,
     /// Independent of settings suppression, which a drained event can set.
     pub(super) resume_handoff: std::sync::Weak<()>,
     pub(super) transcript_copy: std::sync::Weak<crate::copy_input_guard::CopyInputGuard>,
@@ -116,7 +120,8 @@ impl InputQueueState {
     }
 
     pub(super) fn submissions_paused(&self) -> bool {
-        self.suppress_queue_autosend
+        self.workspace_pending.is_some()
+            || self.suppress_queue_autosend
             || self.transcript_copy.strong_count() > 0
             || self.resume_handoff.strong_count() > 0
     }
@@ -125,6 +130,10 @@ impl InputQueueState {
         self.queued_user_messages
             .iter()
             .any(QueuedUserMessage::is_unconfirmed)
+            || self
+                .pending_steers
+                .iter()
+                .any(|steer| steer.needs_confirmation)
     }
 
     pub(super) fn has_queued_follow_up_messages(&self) -> bool {
@@ -132,6 +141,7 @@ impl InputQueueState {
     }
 
     pub(super) fn clear(&mut self) {
+        self.workspace_pending = None;
         self.awaiting_dispatch.clear();
         self.startup_submission = None;
         self.recovered_queue = false;
@@ -204,6 +214,7 @@ mod tests {
             client_id: "test-submission".to_string(),
             admitted_turn_id: None,
             retry_on_interrupt: false,
+            needs_confirmation: false,
             optimistically_rendered: false,
             user_message: UserMessage::from("pending"),
             history_record: UserMessageHistoryRecord::UserMessageText,

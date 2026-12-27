@@ -684,6 +684,16 @@
             "string",
             "null"
           ]
+        },
+        "workspaceAnnouncements": {
+          "description": "Managed workspace announcements in display order.",
+          "items": {
+            "$ref": "#/definitions/WorkspaceAnnouncement"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -719,6 +729,10 @@
                 "string",
                 "null"
               ]
+            },
+            "includeWorkspaceRoots": {
+              "description": "Request authoritative workspace roots in supported hook events.",
+              "type": "boolean"
             },
             "onFailure": {
               "anyOf": [
@@ -779,6 +793,10 @@
                 "integer",
                 "null"
               ]
+            },
+            "includeWorkspaceRoots": {
+              "description": "Request authoritative workspace roots in supported hook events.",
+              "type": "boolean"
             },
             "input": {
               "additionalProperties": true,
@@ -1381,6 +1399,15 @@
             }
           ]
         },
+        "resource_attributes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "span_attributes": {
           "additionalProperties": {
             "type": "string"
@@ -1511,6 +1538,33 @@
         "mxc"
       ],
       "type": "string"
+    },
+    "WorkspaceAnnouncement": {
+      "properties": {
+        "buttonLabel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "message"
+      ],
+      "type": "object"
     }
   },
   "properties": {

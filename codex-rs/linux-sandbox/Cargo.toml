@@ -30,7 +30,6 @@ etherparse = { version = "=0.21.1", default-features = false }
 hickory-proto = "=0.26.3"
 ignore = { workspace = true }
 indexmap = { workspace = true }
-landlock = { workspace = true }
 rand = { workspace = true }
 libc = { workspace = true }
 rustix = { workspace = true, features = ["process", "thread"] }
@@ -45,6 +44,7 @@ url = { workspace = true }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 codex-core = { workspace = true }
 codex-utils-cargo-bin = { workspace = true }
+codex-utils-pty = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = "3.3.1"

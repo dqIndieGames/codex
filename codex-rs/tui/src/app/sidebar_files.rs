@@ -345,6 +345,8 @@ impl App {
             let file_preview_unavailable =
                 if session.windows_sandbox_host != WindowsSandboxHost::Local {
                     Some("Requires workspace on server host")
+                } else if server.supports_local_windows_file_tabs() {
+                    None
                 } else if server.app_server_platform_family() == Some("windows")
                     || (cfg!(windows) && !server.uses_remote_workspace())
                     || cwd.as_ref().and_then(PathUri::infer_path_convention)
@@ -373,7 +375,7 @@ impl App {
                     || cell.is::<crate::history_cell::UserHistoryCell>()
                     || cell.is::<crate::history_cell::ProposedPlanCell>()
                     || cell.is::<crate::history_cell::ProposedPlanStreamCell>()
-                    || cell.is::<crate::history_cell::DelegatedMessageCell>()
+                    || cell.is::<crate::history_cell::DeliveredPromptCell>()
             })
             .flat_map(|cell| cell.transcript_hyperlink_lines(LINK_SCAN_WIDTH))
             .flat_map(|line| line.hyperlinks)

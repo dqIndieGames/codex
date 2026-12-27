@@ -181,9 +181,15 @@ impl App {
         if let AppEvent::InsertHistoryCell(cell) = &mut *event {
             if key.backend_id == server.backend_id() {
                 self.prepare_collab_history(server, cell.as_mut());
-                self.link_viewed_image(cell.as_mut(), &self.app_server_target);
-            } else if let Some(root) = self.thread_views.get(key).and_then(|v| v.parked.as_ref()) {
-                self.link_viewed_image(cell.as_mut(), root.target());
+                self.link_viewed_image(cell.as_mut(), self.app_server_target.thread_params_mode());
+            } else if let Some(view) = self.thread_views.get(key)
+                && let Some(parked) = &view.parked
+            {
+                let origin = match parked {
+                    ParkedView::Root(root) => root.target().thread_params_mode(),
+                    ParkedView::Agent => view.chat_widget.thread_params_mode,
+                };
+                self.link_viewed_image(cell.as_mut(), origin);
             }
         }
         self.thread_views
@@ -262,8 +268,16 @@ impl ThreadView {
             AppEvent::CompleteBackgroundCommand(cell) => {
                 self.complete_background_command(&mut output, cell);
             }
+            AppEvent::McpServerNamesLoaded { request_id, names } => {
+                self.chat_widget.on_mcp_server_names(request_id, names);
+            }
+            AppEvent::FetchMcpServerNames { request_id, .. } => {
+                self.chat_widget
+                    .on_mcp_server_names(request_id, /*names*/ None);
+            }
             AppEvent::ConsolidateAgentMessage { .. }
             | AppEvent::ConsolidateProposedPlan(_)
+            | AppEvent::DiscardCloudFragment { .. }
             | AppEvent::CorrectFlushedAgentMessage { .. } => {
                 let cwd = self.chat_widget.config_ref().cwd.clone();
                 if self.apply_stream_event(&mut output, event, &cwd).finalizes {
@@ -347,6 +361,8 @@ impl ThreadView {
             // Accepted editor work keeps its order until this same editor returns.
             AppEvent::FetchMcpInventory { .. }
             | AppEvent::McpInventoryLoaded { .. }
+            | AppEvent::CheckPlugins { .. }
+            | AppEvent::PluginsChecked { .. }
             | AppEvent::FetchPluginsList { .. }
             | AppEvent::PluginsLoaded { .. }
             | AppEvent::PluginRemoteSectionsLoaded { .. }
@@ -371,6 +387,7 @@ impl ThreadView {
             | AppEvent::ScopedModelPicker { .. }
             | AppEvent::UpdateModel(_)
             | AppEvent::DisableUnavailableDaybreak { .. }
+            | AppEvent::SwitchToDaybreakModel { .. }
             | AppEvent::UpdateReasoningEffort(_)
             | AppEvent::UpdatePlanModeReasoningEffort(_)
             | AppEvent::PersistPlanModeReasoningEffort(_)
@@ -418,6 +435,7 @@ impl ThreadView {
             | AppEvent::FetchModels { .. }
             | AppEvent::ModelsLoaded { .. }
             | AppEvent::ApiKeyCompatModelsLoaded { .. }
+            | AppEvent::RefreshCloudSkillPicker
             | AppEvent::RefreshCloudPluginPicker
             | AppEvent::RefreshPluginMentions
             | AppEvent::PluginMentionsLoaded { .. }

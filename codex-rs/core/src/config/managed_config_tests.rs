@@ -25,6 +25,7 @@ use codex_protocol::config_types::TrustLevel;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::permissions::FileSystemSandboxEntry;
 use codex_protocol::protocol::AskForApproval;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathConvention;
@@ -249,10 +250,15 @@ max_section_entry_tokens = 1
             true,
         ),
     ] {
-        let sections = sections.replace("sync_", &format!("{target}_"));
+        // Async without a table uses the built-in limits, covered below.
+        if target == "async" && sections.is_empty() {
+            continue;
+        }
         for enabled in [false, true] {
+            let sync = target == "sync" && enabled;
+            let async_scoring = target == "async" && enabled;
             let toml = format!(
-                "[features.guardianv2]\nenabled = false\n{target}_elastic_budgeting = {enabled}\n{sections}"
+                "[features.guardianv2]\nenabled = false\nsync_elastic_budgeting = {sync}\nasync_elastic_budgeting = {async_scoring}\n{sections}"
             );
             let cfg = toml::from_str(&toml).unwrap();
             let result = load_base_config_in_cwd(home.abs(), home.path(), cfg).await;
@@ -289,7 +295,7 @@ async fn transcript_audio_elastic_budget_loads_for_both_reviewers() {
     let sections = toml::Value::try_from(&policy.sections).unwrap();
     let home = TempDir::new().unwrap();
     let toml = format!(
-        "[features.guardianv2]\nsync_elastic_budgeting = true\nasync_elastic_budgeting = true\nsync_elastic_sections = {sections}\nasync_elastic_sections = {sections}"
+        "[features.guardianv2]\nsync_elastic_budgeting = true\nsync_elastic_sections = {sections}"
     );
     let cfg = toml::from_str(&toml).unwrap();
     let config = load_base_config_in_cwd(home.abs(), home.path(), cfg)
@@ -305,26 +311,56 @@ async fn transcript_audio_elastic_budget_loads_for_both_reviewers() {
 }
 
 #[tokio::test]
-async fn only_sync_uses_elastic_budgeting_by_default() {
+async fn both_reviewers_share_the_default_elastic_budget() {
     let config = super::test_config().await;
-    config
-        .guardian_sync_elastic_budget
-        .unwrap()
-        .validate()
+    let budget = config.guardian_sync_elastic_budget.unwrap();
+    budget.validate().unwrap();
+    assert_eq!(config.guardian_async_elastic_budget, Some(budget));
+}
+
+#[test_case::test_case("", codex_guardian_context::ContextBudgeting::Elastic; "default_capture")]
+#[test_case::test_case("sync_elastic_budgeting = false", codex_guardian_context::ContextBudgeting::Fixed; "fixed_capture")]
+#[tokio::test]
+async fn async_elastic_opt_in_uses_builtin_limits_without_changing_capture(
+    sync_setting: &str,
+    capture: codex_guardian_context::ContextBudgeting,
+) {
+    let home = TempDir::new().unwrap();
+    let cfg = toml::from_str(&format!(
+        "[features.guardianv2]\n{sync_setting}\nasync_elastic_budgeting = true"
+    ))
+    .unwrap();
+    let config = load_base_config_in_cwd(home.abs(), home.path(), cfg)
+        .await
         .unwrap();
-    assert_eq!(config.guardian_async_elastic_budget, None);
+    assert_eq!(config.guardian_context_budgeting(), capture);
+    assert_eq!(
+        config.guardian_async_elastic_budget,
+        Some(codex_guardian_context::ElasticBudgetConfig::synchronous().unwrap()),
+    );
 }
 
 #[tokio::test]
-async fn async_elastic_opt_in_preserves_fixed_capture() {
-    let mut config = super::test_config().await;
-    config.guardian_sync_elastic_budget = None;
-    config.guardian_async_elastic_budget =
-        Some(core_test_support::guardian::elastic_budget_config());
+async fn legacy_async_elastic_sections_cannot_override_shared_limits() {
+    let home = TempDir::new().unwrap();
+    let legacy = core_test_support::guardian::elastic_budget_config().sections;
+    let sections = toml::Value::try_from(legacy).unwrap();
+    let cfg = toml::from_str(&format!(
+        "[features.guardianv2]\nasync_elastic_budgeting = true\nasync_elastic_sections = {sections}"
+    ))
+    .unwrap();
+    let config = load_base_config_in_cwd(home.abs(), home.path(), cfg)
+        .await
+        .unwrap();
     assert_eq!(
-        config.guardian_context_budgeting(),
-        codex_guardian_context::ContextBudgeting::Fixed,
+        config.guardian_async_elastic_budget,
+        Some(codex_guardian_context::ElasticBudgetConfig::synchronous().unwrap()),
     );
+    assert!(config.startup_warnings.iter().any(|warning| {
+        warning.contains("async_elastic_sections")
+            && warning.contains("`sync_elastic_sections`")
+            && warning.contains("`sync_elastic_budgeting`")
+    }));
 }
 
 #[tokio::test]
@@ -555,31 +591,97 @@ sandbox_mode = "danger-full-access"
     Ok(())
 }
 
+#[test_case::test_case(""; "unrestricted")]
+#[test_case::test_case("':workspace_roots' = 'deny'"; "child deny")]
 #[tokio::test]
-async fn named_full_access_profile_with_never_is_rejected_when_requirements_force_read_only()
--> std::io::Result<()> {
+async fn named_full_access_profile_with_never_is_rejected_when_requirements_force_read_only(
+    restriction: &str,
+) -> std::io::Result<()> {
     let codex_home = TempDir::new()?;
     std::fs::write(
         codex_home.path().join(CONFIG_TOML_FILE),
-        r#"approval_policy = "never"
+        format!(
+            r#"approval_policy = "never"
 default_permissions = "dev"
 
 [permissions.dev.filesystem]
 ":root" = "write"
-"#,
+{restriction}
+"#
+        ),
     )?;
 
-    let err =
-        load_with_enterprise_requirement(&codex_home, r#"allowed_sandbox_modes = ["read-only"]"#)
-            .await
-            .expect_err(
-                "requirements-constrained full-access profile should require sandbox approval",
-            );
+    let err = load_with_enterprise_requirement(
+        &codex_home,
+        r#"allowed_sandbox_modes = ["read-only", "workspace-write"]"#,
+    )
+    .await
+    .expect_err("requirements-constrained full-access profile should require sandbox approval");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(
         err.to_string(),
         "`approval_policy = \"never\"` cannot be used because requirements do not allow `sandbox_mode = \"danger-full-access\"`; Codex would fall back to read-only permissions with approvals disabled. Choose an `approval_policy` based on what you need, such as `on-request`, or choose an allowed sandbox mode."
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn root_deny_preserves_workspace_write_under_requirements() -> anyhow::Result<()> {
+    let fixture = ConfigFixture::new()?;
+    fixture.write_requirements(r#"allowed_sandbox_modes = ["read-only", "workspace-write"]"#)?;
+    fixture.write_user_config(
+        r#"
+default_permissions = "dev"
+[permissions.dev.filesystem]
+":root" = "write"
+"/" = "deny"
+":workspace_roots" = "write"
+"#,
+    )?;
+    let config = fixture.load().await?;
+    let policy = config.permissions.file_system_sandbox_policy();
+    let cwd = config.cwd.as_path();
+    assert!(policy.can_write_local_path_with_cwd(cwd, cwd));
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_fallback_preserves_drive_scope() -> anyhow::Result<()> {
+    let fixture = ConfigFixture::new()?;
+    fixture.write_requirements(r#"allowed_sandbox_modes = ["read-only", "workspace-write"]"#)?;
+    fixture.write_user_config(r#"default_permissions = ":workspace""#)?;
+    let drive = PathUri::parse("file:///C:/")?;
+    let profile = |access| {
+        let entry = FileSystemSandboxEntry::new(drive.clone().into(), access);
+        PermissionProfile::from_runtime_permissions(
+            &FileSystemSandboxPolicy::restricted(vec![entry]),
+            NetworkSandboxPolicy::Restricted,
+        )
+    };
+    let config = fixture
+        .builder()
+        .harness_overrides(ConfigOverrides {
+            permission_profile: Some(profile(FileSystemAccessMode::Write)),
+            approval_policy: Some(AskForApproval::OnRequest),
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    let saved = config.permissions.effective_permission_profile();
+    assert_eq!(saved, profile(FileSystemAccessMode::Read));
+    let resumed = fixture
+        .builder()
+        .harness_overrides(ConfigOverrides {
+            persisted_permission_profile: Some(saved),
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    assert_eq!(
+        resumed.permissions.effective_permission_profile(),
+        profile(FileSystemAccessMode::Read)
     );
     Ok(())
 }
@@ -978,7 +1080,9 @@ shell_tool = false
 
 #[test_case::test_case(Feature::Personality; "personality")]
 #[test_case::test_case(Feature::GuardianThreadContext; "guardian thread context")]
+#[test_case::test_case(Feature::AnalyticsPlanHistory; "analytics plan history")]
 #[test_case::test_case(Feature::Worktrees; "worktrees")]
+#[test_case::test_case(Feature::DeferEnvironmentContext; "defer environment context")]
 #[test_case::test_case(Feature::RealtimeConversation; "realtime conversation")]
 #[test_case::test_case(Feature::ShellZshFork; "shell zsh fork")]
 #[test_case::test_case(Feature::UnifiedExecZshFork; "unified exec zsh fork")]
@@ -1004,7 +1108,12 @@ fn retired_feature_requirements_do_not_pin_configured_values(
                 name: "enterprise".to_string(),
             },
         );
-        validate_feature_requirements_for_config_toml(&cfg, &cfg, Some(&requirement))?;
+        validate_feature_requirements_for_config_toml(
+            &cfg,
+            &cfg,
+            Some(&requirement),
+            FeaturePolicy::default(),
+        )?;
 
         let configured_features = Features::from_sources(
             FeatureConfigSource {
@@ -1032,7 +1141,10 @@ fn retired_feature_requirements_do_not_pin_configured_values(
                 usize::from(feature != Feature::Personality),
             ),
         );
-        if matches!(feature, Feature::Worktrees | Feature::RealtimeConversation) {
+        if matches!(
+            feature,
+            Feature::AnalyticsPlanHistory | Feature::Worktrees | Feature::RealtimeConversation
+        ) {
             assert!(
                 warnings[0].contains(&format!("Ignoring removed `features` requirement `{key}`"))
             );
@@ -1044,9 +1156,11 @@ fn retired_feature_requirements_do_not_pin_configured_values(
     Ok(())
 }
 
-#[test_case::test_case("", ApprovalsReviewer::User; "workspace")]
+#[test_case::test_case("", ApprovalsReviewer::AutoReview; "workspace")]
 #[test_case::test_case("approval_policy = 'never'", ApprovalsReviewer::User; "never")]
 #[test_case::test_case("model_provider = 'ollama'", ApprovalsReviewer::User; "other_provider")]
+#[test_case::test_case("openai_base_url = 'https://example.test/v1'", ApprovalsReviewer::User; "custom_endpoint")]
+#[test_case::test_case("openai_base_url = 'https://api.openai.com/v1'", ApprovalsReviewer::AutoReview; "openai_endpoint")]
 #[test_case::test_case("approvals_reviewer = 'user'", ApprovalsReviewer::User; "explicit_manual")]
 #[test_case::test_case("[features]\nguardian_approval = false", ApprovalsReviewer::User; "disabled")]
 #[tokio::test]
@@ -1092,7 +1206,7 @@ async fn approvals_reviewer_stays_manual_outside_workspace_write(
 
 #[test_case::test_case("default_permissions = ':workspace'", "allowed_approvals_reviewers = ['user']", ApprovalsReviewer::User; "require_manual")]
 #[test_case::test_case("default_permissions = ':read-only'", "allowed_approvals_reviewers = ['guardian_subagent']", ApprovalsReviewer::AutoReview; "require_auto_review")]
-#[test_case::test_case("default_permissions = ':workspace'\napproval_policy = 'never'", "allowed_approval_policies = ['on-request']", ApprovalsReviewer::User; "effective_approval_policy")]
+#[test_case::test_case("default_permissions = ':workspace'\napproval_policy = 'never'", "allowed_approval_policies = ['on-request']", ApprovalsReviewer::AutoReview; "effective_approval_policy")]
 #[tokio::test]
 async fn approvals_reviewer_defaults_follow_requirements(
     contents: &str,
@@ -1404,6 +1518,7 @@ exporter = { otlp-http = { endpoint = "https://user.example/logs", protocol = "j
 trace_exporter = { otlp-grpc = { endpoint = "https://user.example:4317" } }
 metrics_exporter = "statsig"
 span_attributes = { "deployment.environment" = "user", machine = "laptop" }
+resource_attributes = { "deployment.team.name" = "user", machine = "laptop" }
 tracestate = { vendor = { tenant = "user", region = "us" }, other = { keep = "yes" } }
 "#,
     r#"
@@ -1415,6 +1530,7 @@ exporter = { otlp-http = { endpoint = "https://managed.example/logs", protocol =
 trace_exporter = "none"
 metrics_exporter = { otlp-grpc = { endpoint = "https://managed.example:4317" } }
 span_attributes = { "deployment.environment" = "production", team = "platform" }
+resource_attributes = { "deployment.team.name" = "platform", region = "us" }
 tracestate = { vendor = { tenant = "managed" }, managed = { required = "yes" } }
 "#,
     r#"
@@ -1426,6 +1542,7 @@ exporter = { otlp-http = { endpoint = "https://managed.example/logs", protocol =
 trace_exporter = "none"
 metrics_exporter = { otlp-grpc = { endpoint = "https://managed.example:4317" } }
 span_attributes = { "deployment.environment" = "production", machine = "laptop", team = "platform" }
+resource_attributes = { "deployment.team.name" = "platform", machine = "laptop", region = "us" }
 tracestate = { vendor = { tenant = "managed", region = "us" }, other = { keep = "yes" }, managed = { required = "yes" } }
 "#,
     true; "managed_exact_values_and_unmanaged_metadata"
@@ -1875,8 +1992,26 @@ extends = ":workspace"
     Ok(())
 }
 
+#[test]
+fn managed_credential_settings_reserve_the_profile_name() -> anyhow::Result<()> {
+    let user = toml::from_str("[build]\nextends = ':workspace'")?;
+    for settings in [
+        "files = [{ path = '/token', url_prefixes = ['https://api.example/'] }]",
+        "mask_files = false",
+    ] {
+        let managed = toml::from_str(&format!("[permissions.build.credentials]\n{settings}"))?;
+        let error = super::merge_managed_permission_profiles(Some(&user), &managed)
+            .expect_err("a user must not supply workspace writes for the managed build profile");
+        assert_eq!(
+            error.to_string(),
+            "requirements.toml permissions profile `build` conflicts with a config-defined profile of the same name"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
-async fn empty_managed_credentials_table_cannot_select_a_user_profile() -> anyhow::Result<()> {
+async fn reserved_managed_credentials_table_cannot_select_a_user_profile() -> anyhow::Result<()> {
     let home = tempdir()?;
     tokio::fs::write(
         home.path().join(CONFIG_TOML_FILE),
@@ -1886,6 +2021,7 @@ async fn empty_managed_credentials_table_cannot_select_a_user_profile() -> anyho
 
     for (selected, child) in [
         ("credentials", ""),
+        ("credentials", "[permissions.credentials.credentials]"),
         ("build", "[permissions.build]\nextends = 'credentials'"),
     ] {
         let requirements = format!(
@@ -1901,7 +2037,7 @@ default_permissions = "{selected}"
         );
         let err = load_with_enterprise_requirement(&home, requirements)
             .await
-            .expect_err("an empty managed profile must not bind to the writable user profile");
+            .expect_err("a managed profile must not bind to the writable user profile");
         assert!(
             err.to_string().contains("`permissions.credentials` in requirements.toml is reserved for shared credential policy; rename the managed profile"),
             "{selected}: {err}"
@@ -2101,6 +2237,16 @@ managed-standard = true
 async fn permission_profile_catalog_marks_profiles_disallowed_by_requirements() -> anyhow::Result<()>
 {
     let fixture = ConfigFixture::new()?;
+    fixture.write_user_config(
+        r#"
+features.credential_masking = true
+[permissions]
+existing.credentials = {}
+local-disabled.credentials.mask_files = false
+local-empty.credentials.files = []
+local-files.credentials.files = [{ path = "/token", url_prefixes = ["https://api.example/"] }]
+"#,
+    )?;
     fixture.write_requirements(
         r#"
 allowed_sandbox_modes = ["read-only", "workspace-write"]
@@ -2108,12 +2254,17 @@ default_permissions = "managed-standard"
 
 [allowed_permission_profiles]
 managed-standard = true
+root-write = true
 
 [permissions.managed-standard]
 extends = ":workspace"
 
 [permissions.managed-disabled]
 extends = ":workspace"
+
+[permissions.root-write.filesystem]
+":root" = "write"
+":workspace_roots" = "deny"
 "#,
     )?;
 
@@ -2145,6 +2296,11 @@ extends = ":workspace"
                 allowed: false,
             },
             PermissionProfileCatalogEntry {
+                id: "existing".to_string(),
+                description: None,
+                allowed: false,
+            },
+            PermissionProfileCatalogEntry {
                 id: "managed-disabled".to_string(),
                 description: None,
                 allowed: false,
@@ -2154,8 +2310,128 @@ extends = ":workspace"
                 description: None,
                 allowed: true,
             },
+            PermissionProfileCatalogEntry {
+                id: "root-write".to_string(),
+                description: None,
+                allowed: false,
+            },
         ]
     );
+    Ok(())
+}
+
+#[test_case::test_case("system.toml"; "system")]
+#[test_case::test_case("managed_config.toml"; "legacy_managed")]
+#[test_case::test_case(".codex/config.toml"; "trusted_project")]
+#[tokio::test]
+async fn profile_inherits_managed_file_masking(source: &str) -> anyhow::Result<()> {
+    let fixture = ConfigFixture::new()?;
+    fixture
+        .write_user_config("default_permissions = 'build'\nfeatures.credential_masking = true")?;
+    if source == ".codex/config.toml" {
+        set_project_trust_level(&fixture.codex_home, fixture.cwd.path(), TrustLevel::Trusted)?;
+        std::fs::create_dir(fixture.cwd.path().join(".codex"))?;
+    }
+    std::fs::write(
+        fixture.cwd.path().join(source),
+        "permissions.build.extends = 'base'",
+    )?;
+    fixture.write_requirements(
+        r#"
+[permissions.base]
+extends = ":read-only"
+credentials.mask_files = true
+credentials.files = [{ path = "/token", url_prefixes = ["https://api.example/"] }]
+"#,
+    )?;
+
+    assert_eq!(
+        fixture.load().await?.credential_file_rules()?,
+        vec![CredentialFileRule {
+            path: "/token".to_string(),
+            extract: None,
+            url_prefixes: vec!["https://api.example/".to_string()],
+        }]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_cannot_drop_managed_file_masking() -> anyhow::Result<()> {
+    let fixture = ConfigFixture::new()?;
+    fixture.write_user_config(
+        r#"
+default_permissions = "build"
+features.credential_masking = true
+permissions.build.extends = "base"
+"#,
+    )?;
+    fixture.write_requirements(
+        r#"
+[permissions.base]
+extends = ":read-only"
+credentials.mask_files = true
+credentials.files = [{ path = "/token", url_prefixes = ["https://api.example/"] }]
+"#,
+    )?;
+    set_project_trust_level(&fixture.codex_home, fixture.cwd.path(), TrustLevel::Trusted)?;
+    let project = fixture.cwd.path().join(".codex");
+    std::fs::create_dir(&project)?;
+    std::fs::write(
+        project.join(CONFIG_TOML_FILE),
+        "permissions.build.extends = ':read-only'",
+    )?;
+
+    let err = fixture.load().await?.credential_file_rules().unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "project configuration cannot remove inherited credential file masking"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn personal_file_masking_preserves_rule_bindings_and_ignores_project_routes()
+-> anyhow::Result<()> {
+    let fixture = ConfigFixture::new()?;
+    let parent = r#"{ path = "/a", url_prefixes = ["https://a.example/", "https://b.example/"] }"#;
+    let child = r#"{ path = "/z", extract = "key=(.+)", url_prefixes = ["https://z.example/"] }"#;
+    fixture.write_user_config(&format!(
+        r#"
+default_permissions = "build"
+features.credential_masking = true
+[permissions.build]
+extends = "base"
+credentials.files = [{child}]
+[permissions.base]
+extends = ":workspace"
+credentials.mask_files = true
+credentials.files = [{parent}]
+"#
+    ))?;
+    set_project_trust_level(&fixture.codex_home, fixture.cwd.path(), TrustLevel::Trusted)?;
+    let project = fixture.cwd.path().join(".codex");
+    std::fs::create_dir(&project)?;
+    std::fs::write(
+        project.join(CONFIG_TOML_FILE),
+        r#"
+[permissions.build]
+description = "Project build"
+credentials.files = [{ path = "/other", url_prefixes = ["https://other.example/"] }]
+"#,
+    )?;
+    let config = fixture.load().await?;
+    let build = config.resolve_permission_profile("build")?;
+    assert_eq!(build.description.as_deref(), Some("Project build"));
+    let expected = toml::from_str::<codex_config::permissions_toml::CredentialPermissionsToml>(
+        &format!("files = [{parent}, {child}]"),
+    )?
+    .files
+    .unwrap();
+    assert_eq!(config.credential_file_rules()?, expected);
+
+    fixture.write_requirements("[permissions.credentials]\nmask_files = false")?;
+    assert!(fixture.load().await?.credential_file_rules()?.is_empty());
     Ok(())
 }
 

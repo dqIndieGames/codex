@@ -4,6 +4,7 @@ mod lifecycle;
 mod regular;
 mod review;
 mod user_shell;
+mod worker;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -24,10 +25,9 @@ use tracing::field;
 use tracing::info;
 use tracing::info_span;
 use tracing::trace;
-use tracing::trace_span;
 use tracing::warn;
 
-use crate::agent::helper_daybreak::turn::HelperTurnAdmission;
+use crate::agent::helper_daybreak::turn::DaybreakTurnAdmission;
 use crate::codex_thread::BackgroundTerminalInfo;
 use crate::config::Config;
 use crate::context::ContextualUserFragment;
@@ -37,13 +37,15 @@ use crate::session::SamplingInterrupt;
 use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::turn::McpStartupRequirements;
-use crate::session::turn::record_delivered_additional_context;
-use crate::session::turn::run_hooks_and_record_input_entries;
 use crate::session::turn_context::NewTurnContextOptions;
 use crate::session::turn_context::TurnContext;
+use crate::session::turn_recording::Recording;
+use crate::session::turn_recording::record_delivered_additional_context;
+use crate::session::turn_recording::run_hooks_and_record_input_entries;
 use crate::state::ActiveTurn;
 use crate::state::RunningTask;
 use crate::state::TaskKind;
+use crate::state::TurnState;
 use crate::turn_diff_tracker::TurnDiffTracker;
 use crate::turn_milestones::TurnMilestoneWatches;
 use codex_analytics::IncompleteReason;
@@ -67,12 +69,10 @@ use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnDiffEvent;
-use codex_protocol::protocol::WarningEvent;
 use codex_protocol::turn_input::NotSubmittedReason;
 use codex_protocol::turn_input::TurnInputSubmission;
 use codex_thread_store::PersistContext;
 
-pub(crate) use admission::HostTurnStarted;
 use codex_features::Feature;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
@@ -198,14 +198,7 @@ fn bool_tag(value: bool) -> &'static str {
     if value { "true" } else { "false" }
 }
 
-/// Async task that drives a [`Session`] turn.
-///
-/// Implementations encapsulate a specific Codex workflow (regular chat,
-/// reviews, ghost snapshots, etc.). Each task instance is owned by a
-/// [`Session`] and executed on a background Tokio task. The trait is
-/// intentionally small: implementers identify themselves via
-/// [`SessionTask::kind`], perform their work in [`SessionTask::run`], and may
-/// release resources in [`SessionTask::abort`].
+/// A task runs once. The session publishes its start and owns terminal cleanup.
 pub(crate) trait SessionTask: Send + Sync + 'static {
     /// Describes the type of work the task performs so the session can
     /// surface it in telemetry and UI.
@@ -213,6 +206,9 @@ pub(crate) trait SessionTask: Send + Sync + 'static {
 
     /// Returns the tracing name for a spawned task span.
     fn span_name(&self) -> &'static str;
+
+    /// Sets up task-specific bookkeeping once execution capacity is available.
+    fn on_admitted(&self, _ctx: &TurnContext) {}
 
     /// Executes the task until completion or cancellation.
     ///
@@ -225,76 +221,12 @@ pub(crate) trait SessionTask: Send + Sync + 'static {
     /// [`CodexErr::TurnAborted`] completes the task through the aborted-turn
     /// lifecycle instead.
     fn run(
-        self: Arc<Self>,
+        self,
         session: Arc<Session>,
         ctx: Arc<TurnContext>,
         input: Vec<TurnInput>,
         cancellation_token: CancellationToken,
     ) -> impl std::future::Future<Output = SessionTaskResult> + Send;
-
-    /// Gives the task a chance to perform cleanup after an abort.
-    ///
-    /// The default implementation is a no-op; override this if additional
-    /// teardown or notifications are required once
-    /// [`Session::abort_all_tasks`] cancels the task.
-    fn abort(
-        &self,
-        session: Arc<Session>,
-        ctx: Arc<TurnContext>,
-    ) -> impl std::future::Future<Output = ()> + Send {
-        async move {
-            let _ = (session, ctx);
-        }
-    }
-}
-
-pub(crate) trait AnySessionTask: Send + Sync + 'static {
-    fn kind(&self) -> TaskKind;
-
-    fn span_name(&self) -> &'static str;
-
-    fn run(
-        self: Arc<Self>,
-        session: Arc<Session>,
-        ctx: Arc<TurnContext>,
-        input: Vec<TurnInput>,
-        cancellation_token: CancellationToken,
-    ) -> BoxFuture<'static, SessionTaskResult>;
-
-    fn abort<'a>(&'a self, session: Arc<Session>, ctx: Arc<TurnContext>) -> BoxFuture<'a, ()>;
-}
-
-impl<T> AnySessionTask for T
-where
-    T: SessionTask,
-{
-    fn kind(&self) -> TaskKind {
-        SessionTask::kind(self)
-    }
-
-    fn span_name(&self) -> &'static str {
-        SessionTask::span_name(self)
-    }
-
-    fn run(
-        self: Arc<Self>,
-        session: Arc<Session>,
-        ctx: Arc<TurnContext>,
-        input: Vec<TurnInput>,
-        cancellation_token: CancellationToken,
-    ) -> BoxFuture<'static, SessionTaskResult> {
-        Box::pin(SessionTask::run(
-            self,
-            session,
-            ctx,
-            input,
-            cancellation_token,
-        ))
-    }
-
-    fn abort<'a>(&'a self, session: Arc<Session>, ctx: Arc<TurnContext>) -> BoxFuture<'a, ()> {
-        Box::pin(SessionTask::abort(self, session, ctx))
-    }
 }
 
 impl Session {
@@ -309,23 +241,46 @@ impl Session {
         self.start_task(turn_context, input, task).await
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "register the turn and its pending input atomically with the suspension fence"
-    )]
     pub(crate) async fn start_task<T: SessionTask>(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
         input: Vec<TurnInput>,
         task: T,
     ) -> TurnInputSubmission {
+        self.register_task(turn_context, input, task, /*reservation*/ None)
+            .await
+    }
+
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "register the turn and its pending input atomically with the suspension fence"
+    )]
+    pub(crate) async fn register_task<T: SessionTask>(
+        self: &Arc<Self>,
+        turn_context: Arc<TurnContext>,
+        input: Vec<TurnInput>,
+        task: T,
+        reservation: Option<&Arc<Mutex<TurnState>>>,
+    ) -> TurnInputSubmission {
+        let superseded = |active: Option<&ActiveTurn>| {
+            reservation.is_some_and(|state| {
+                active.is_none_or(|turn| !Arc::ptr_eq(&turn.turn_state, state))
+            })
+        };
+        // Context construction can outlive the wake. Don't apply its plugin selection
+        // to a replacement turn. Setup can also yield, so check again at registration.
+        if reservation.is_some() && superseded(self.active_turn.lock().await.as_ref()) {
+            return TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::Superseded,
+            };
+        }
+        self.end_cloud_plugin_prewarm_idle();
         self.activate_plugin_selection(&turn_context).await;
         // Inherited or recovered roots are applied before task start. Otherwise this
         // task owns its turn, including background work. Later mail cannot change it.
         turn_context
             .turn_metadata_state
             .set_root_turn_id(turn_context.sub_id.clone());
-        let task: Arc<dyn AnySessionTask> = Arc::new(task);
         let task_kind = task.kind();
         let span_name = task.span_name();
         crate::turn_timing::review_execution::observe_pending_review_execution(
@@ -352,6 +307,11 @@ impl Session {
             if self.turn_starts_closed() {
                 return TurnInputSubmission::NotSubmitted {
                     reason: NotSubmittedReason::ServerDraining,
+                };
+            }
+            if superseded(active.as_ref()) {
+                return TurnInputSubmission::NotSubmitted {
+                    reason: NotSubmittedReason::Superseded,
                 };
             }
             let turn = active.get_or_insert_with(ActiveTurn::default);
@@ -401,6 +361,14 @@ impl Session {
         debug_assert!(turn.task.is_none());
         // Keep mail in its queue until a task owns it. Suspension can save it if it wins this lock.
         let (pending_items, _) = self.input_queue.drain_mailbox_input_items().await;
+        // A follow-up can carry injections from a previous turn. Claim their IDs before admission.
+        for input in &pending_items {
+            if let TurnInput::ResponseItem(item) = input
+                && let Some(id) = item.item.id()
+            {
+                turn.injected_mail_ids.insert(id.clone());
+            }
+        }
         self.input_queue
             .extend_pending_input_for_turn_state(&turn_state, pending_items)
             .await;
@@ -421,7 +389,7 @@ impl Session {
                 .bind_milestone_watches(&watches);
         }
         let host_admission = self.host_turn_admission();
-        let (agent_execution_guard, task_input) = match &host_admission {
+        let (agent_execution_guard, task_input) = match host_admission {
             Some(_) => {
                 turn_context.park_initial_input(input);
                 (None, Vec::new())
@@ -436,10 +404,10 @@ impl Session {
         };
         // Native admission is synchronous, including unrestricted turns that have no guard.
         turn.admitted = host_admission.is_none();
+        self.publish_root_turn_cost(&turn_context);
         let done_clone = Arc::clone(&done);
         let session = Arc::clone(self);
         let ctx = Arc::clone(&turn_context);
-        let task_for_run = Arc::clone(&task);
         let task_cancellation_token = cancellation_token.child_token();
         self.bind_input_transcription(&turn_context, &task_cancellation_token);
         // Task-owned turn spans keep a core-owned span open for the
@@ -459,78 +427,14 @@ impl Session {
             codex.turn.token_usage.output_tokens = field::Empty,
             codex.turn.token_usage.reasoning_output_tokens = field::Empty,
             codex.turn.token_usage.total_tokens = field::Empty,
+            codex.turn.guardian_completion = field::Empty,
         );
         let storage_originator = AuthStorageOriginator::from_client_name(&turn_context.originator);
         let span_link = codex_otel::SpanLink::capture(&task_span);
         let task_future = async move {
-            let ctx_for_finish = Arc::clone(&ctx);
-            let mut _tool_result_capture = None;
-            let mut task_result = async {
-                let input = match host_admission {
-                    Some(provider) => admission::admit(
-                        &session,
-                        &ctx,
-                        task_kind,
-                        provider.as_ref(),
-                        &task_cancellation_token,
-                    ).await?,
-                    None => task_input,
-                };
-                if task_kind == TaskKind::Regular
-                    && session.services.executed_tool_calls.captures_result_bodies()
-                    && session.services.analytics_events_client.is_enabled()
-                {
-                    _tool_result_capture = session.services.executed_tool_calls.begin_turn(&ctx);
-                }
-                ctx.turn_metadata_state.admit_git_enrichment();
-                task_for_run
-                    .run(
-                        Arc::clone(&session),
-                        ctx,
-                        input,
-                        task_cancellation_token.child_token(),
-                    )
-                    .instrument(trace_span!("session_task.run"))
-                    .await
-            }.await;
-            loop {
-                // Private reviewers save their transcript together with the terminal event.
-                // Errors and cancellation retain their existing save path.
-                if (!session.is_private_guardian_reviewer().await
-                    || task_cancellation_token.is_cancelled()
-                    || task_result.is_err())
-                    && let Err(err) = session.flush_rollout().await
-                {
-                    warn!("failed to flush rollout before completing turn: {err}");
-                    session.send_event(
-                        ctx_for_finish.as_ref(),
-                        EventMsg::Warning(WarningEvent {
-                            message: format!(
-                                "Failed to save the conversation transcript; Codex will continue retrying. Error: {err}"
-                            ),
-                        }),
-                    )
-                    .await;
-                }
-                if task_cancellation_token.is_cancelled() {
-                    break;
-                }
-                let Some(requirements) = session
-                    .on_task_finished(Arc::clone(&ctx_for_finish), task_result)
-                    .await
-                else {
-                    break;
-                };
-                task_result = RegularTask::run_turns(
-                    Arc::clone(&session),
-                    Arc::clone(&ctx_for_finish),
-                    Vec::new(),
-                    requirements,
-                    /*prewarmed_client_session*/ None,
-                    task_cancellation_token.child_token(),
-                )
+            session
+                .run_task(ctx, task, task_input, task_cancellation_token)
                 .await;
-            }
             done_clone.notify_waiters();
         }
         .instrument(task_span);
@@ -540,6 +444,10 @@ impl Session {
                 &turn_context,
             );
         }
+        // Publish selection identity under the same active-turn lock as live changes.
+        self.services
+            .thread_extension_data
+            .insert_arc(turn_context.capture_current_model_info());
         let handle = tokio::spawn(storage_originator.scope(task_future));
         let timer = turn_context
             .session_telemetry
@@ -550,7 +458,6 @@ impl Session {
             done,
             handle: AbortOnDropHandle::new(handle),
             kind: task_kind,
-            task,
             mcp_elicitation_cancellation: if SamplingInterrupt::enabled(&turn_context) {
                 cancellation_token.child_token()
             } else {
@@ -610,7 +517,7 @@ impl Session {
         let turn_state = reservation.turn_state;
         let previous_options = reservation.previous_options;
 
-        let helper_admission = HelperTurnAdmission::capture(self);
+        let daybreak_admission = DaybreakTurnAdmission::for_helper(self);
         self.services
             .models_manager
             .refresh_after_auth_change(self.get_config().await.http_client_factory())
@@ -628,8 +535,7 @@ impl Session {
             final_output_json_schema: start_options.final_output_json_schema,
             prompt_cache_ttl: start_options.prompt_cache_ttl,
             cyber_access_program: start_options.cyber_access_program,
-            helper_admission: triggered.then_some(helper_admission).flatten(),
-            goal_daybreak: None,
+            daybreak_admission: triggered.then_some(daybreak_admission).flatten(),
         };
         let turn_context = self
             .new_turn_with_configuration(sub_id, configuration, options)
@@ -658,19 +564,13 @@ impl Session {
             );
         self.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
             .await;
-        // Context construction can outlive an interrupt or replacement. Do not let
-        // start_task recreate a turn whose reservation is no longer ours.
-        if self
-            .active_turn
-            .lock()
-            .await
-            .as_ref()
-            .is_none_or(|turn| !Arc::ptr_eq(&turn.turn_state, &turn_state))
-        {
-            return;
-        }
-        self.start_task(turn_context, Vec::new(), RegularTask::new())
-            .await;
+        self.register_task(
+            turn_context,
+            Vec::new(),
+            RegularTask::new(),
+            Some(&turn_state),
+        )
+        .await;
     }
 
     pub(crate) fn interrupt_task(
@@ -844,14 +744,13 @@ impl Session {
             }
         };
         // A late steer cannot reopen the stopped rollout after the turn loop has finished.
-        let can_continue = regular_output.is_some()
-            && turn_context.terminal_error.lock().await.is_none()
-            && !self.work_budget().is_exhausted();
+        let can_continue =
+            regular_output.is_some() && self.may_continue_sampling(&turn_context).await;
         let finishing = CancellationToken::new();
         let finish_recording = finishing.clone().drop_guard();
         let (
             turn_state,
-            unadmitted_task,
+            unadmitted_review,
             initial_input,
             outcome_handoff,
             slot_released,
@@ -880,8 +779,7 @@ impl Session {
             let initial_input = turn_context.take_initial_input();
             (
                 Arc::clone(&active_turn.turn_state),
-                (task._agent_execution_guard.is_none() && initial_input.is_some())
-                    .then_some(task.task),
+                !active_turn.admitted && task.kind == TaskKind::Review,
                 initial_input,
                 task.outcome_handoff,
                 task.slot_released,
@@ -916,15 +814,24 @@ impl Session {
             &turn_context.capture_current_model_info(),
             initial_input.as_deref(),
             &pending_input,
-            PersistContext::Standard,
+            Recording::Live(PersistContext::Standard),
         )
         .await;
+        let recheck_deferred_mail = if !pending_input.is_empty()
+            && can_continue
+            && !sampling_interrupted
+            && let Ok(recorded) = &record_result
+            && let Some(sequence) = recorded.deferred_mail_sequence
+        {
+            self.mark_deferred_mail_for_wake(&turn_context, sequence)
+                .await
+        } else {
+            false
+        };
         self.reject_realtime_handoffs_for_turn(&turn_context.sub_id)
             .await;
-        if let Some(task) = unadmitted_task {
-            // The task never ran. Unwind setup such as entering review mode.
-            task.abort(Arc::clone(self), Arc::clone(&turn_context))
-                .await;
+        if unadmitted_review {
+            review::abort_review(Arc::clone(self), Arc::clone(&turn_context)).await;
         }
         let stop_cause = {
             let terminal_error = turn_context.terminal_error.lock().await;
@@ -1135,16 +1042,16 @@ impl Session {
                 time_to_first_token_ms,
             })
         };
-        let saved_guardian_completion =
+        let private_guardian_completion =
             matches!(event, EventMsg::TurnComplete(_)) && self.is_private_guardian_reviewer().await;
         self.finish_turn_diff(&turn_context, &event).await;
-        if !saved_guardian_completion {
+        if !private_guardian_completion {
             self.send_event(turn_context.as_ref(), event.clone()).await;
         }
 
         let cleared_active_turn = self.clear_taskless_turn(&turn_state).await;
         drop(slot_released);
-        if saved_guardian_completion {
+        if private_guardian_completion {
             // The parent can request another review as soon as it receives this event.
             self.send_event(turn_context.as_ref(), event).await;
         }
@@ -1153,12 +1060,12 @@ impl Session {
         if cleared_active_turn && !sampling_interrupted {
             self.emit_thread_idle_lifecycle_if_idle(idle_cause).await;
         }
-        // Private reviewers already flushed the terminal event before delivering it.
+        // Private reviewers already queued or flushed the save before delivering the terminal event.
         // Other buffering writers still need a barrier for the terminal event.
-        if !saved_guardian_completion && let Err(err) = self.flush_rollout().await {
+        if !private_guardian_completion && let Err(err) = self.flush_rollout().await {
             warn!("failed to flush rollout after emitting terminal turn event: {err}");
         }
-        if cleared_active_turn {
+        if cleared_active_turn || recheck_deferred_mail {
             self.maybe_start_turn_for_pending_work().await;
         }
         None
@@ -1169,7 +1076,16 @@ impl Session {
         let (EventMsg::TurnComplete(_), Some(tracker)) = (terminal_event, tracker) else {
             return;
         };
-        let unified_diff = tracker.lock().await.get_unified_diff();
+        let (edits, unified_diff) = {
+            let tracker = tracker.lock().await;
+            (tracker.file_edits(), tracker.get_unified_diff())
+        };
+        if let Some(edits) = edits
+            && let Some(thread) = &self.services.live_thread
+            && let Some(send) = thread.file_edit_subscriber()
+        {
+            send(&turn.sub_id, edits);
+        }
         if let Some(unified_diff) = unified_diff {
             self.send_event(turn, EventMsg::TurnDiff(TurnDiffEvent { unified_diff }))
                 .await;
@@ -1242,6 +1158,42 @@ impl Session {
         }
     }
 
+    /// Injection acknowledges queueing. After the task stops, save its mail
+    /// before interruption or suspension discards the remaining input.
+    pub(crate) async fn record_pending_agent_mail(&self, context: &TurnContext, turn: &ActiveTurn) {
+        let model_info = context.capture_current_model_info();
+        let mut remaining_input = Vec::new();
+        for entry in self
+            .input_queue
+            .take_pending_input_for_turn_state(&turn.turn_state)
+            .await
+        {
+            match entry {
+                InputQueueEntry {
+                    input: TurnInput::ResponseItem(item),
+                    additional_context,
+                } if matches!(item.item, ResponseItem::AgentMessage { .. }) => {
+                    if let Some(additional_context) = additional_context {
+                        record_delivered_additional_context(
+                            self,
+                            context,
+                            &model_info,
+                            &additional_context,
+                        )
+                        .await;
+                    }
+                    self.record_annotated_conversation_items(context, &model_info, vec![item])
+                        .await;
+                }
+                entry => remaining_input.push(entry),
+            }
+        }
+        // Existing cleanup requeues native terminal results from this input.
+        self.input_queue
+            .extend_pending_input_for_turn_state(&turn.turn_state, remaining_input)
+            .await;
+    }
+
     async fn handle_task_abort(
         self: &Arc<Self>,
         task: RunningTask,
@@ -1296,7 +1248,6 @@ impl Session {
                 handle.await
             }
         };
-        let session_task = task.task;
         // A task may finish normally between the deadline and the abort.
         if let Err(error) = joined {
             warn!(%error, "task {sub_id} did not finish gracefully");
@@ -1324,47 +1275,12 @@ impl Session {
         self.reject_realtime_handoffs_for_turn(&task.turn_context.sub_id)
             .await;
 
-        session_task
-            .abort(Arc::clone(self), Arc::clone(&task.turn_context))
-            .await;
+        if task.kind == TaskKind::Review {
+            review::abort_review(Arc::clone(self), Arc::clone(&task.turn_context)).await;
+        }
 
         if reason == TurnAbortReason::Interrupted {
-            // Injection acknowledges queueing. Preserve accepted agent mail before
-            // teardown discards pending input and the host observes TurnAborted.
-            let model_info = task.turn_context.capture_current_model_info();
-            let mut remaining_input = Vec::new();
-            for input in self
-                .input_queue
-                .take_pending_input_for_turn_state(turn_state)
-                .await
-            {
-                match input {
-                    InputQueueEntry {
-                        input: TurnInput::ResponseItem(item),
-                        additional_context,
-                    } if matches!(item.item, ResponseItem::AgentMessage { .. }) => {
-                        if let Some(context) = additional_context {
-                            record_delivered_additional_context(
-                                self,
-                                &task.turn_context,
-                                &model_info,
-                                &context,
-                            )
-                            .await;
-                        }
-                        self.record_annotated_conversation_items(
-                            &task.turn_context,
-                            &model_info,
-                            vec![item],
-                        )
-                        .await;
-                    }
-                    input => remaining_input.push(input),
-                }
-            }
-            // Existing cleanup requeues native terminal results from this input.
-            self.input_queue
-                .extend_pending_input_for_turn_state(turn_state, remaining_input)
+            self.record_pending_agent_mail(&task.turn_context, active_turn)
                 .await;
             if record_interrupted_turn_marker {
                 self.record_interrupted_turn_history(

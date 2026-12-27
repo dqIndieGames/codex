@@ -187,17 +187,17 @@ pub struct GuardianElasticSectionConfigToml {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GuardianV2ConfigToml {
-    /// Enable elastic allocation for asynchronous Guardian requests. Defaults to false.
+    /// Asynchronous scoring follows synchronous budgeting by default. Set false to use fixed limits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub async_elastic_budgeting: Option<bool>,
-    /// Section limits validated when asynchronous elastic budgeting is enabled.
+    /// Deprecated and ignored. Use `sync_elastic_sections` with an explicit `sync_elastic_budgeting` setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub async_elastic_sections: Option<BTreeMap<String, GuardianElasticSectionConfigToml>>,
     /// Synchronous Guardian requests use the built-in elastic budget by default.
     /// Set false for fixed budgeting or true to use `sync_elastic_sections`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_elastic_budgeting: Option<bool>,
-    /// Named section limits, decoded and validated by Guardian when the switch is enabled.
+    /// Section limits shared by synchronous review and asynchronous scoring.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_elastic_sections: Option<BTreeMap<String, GuardianElasticSectionConfigToml>>,
     /// Transcript encoding for synchronous Guardian review and asynchronous scoring. Defaults to line.
@@ -359,6 +359,37 @@ pub struct GuardianV3ConfigToml {
     /// Maximum estimated tokens per custom routing or retrieval prompt. Unset means uncapped. Ignored in project config.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_instruction_tokens: Option<usize>,
+    /// Percentages of eligible shadow roots. Must total 100. Defaults to all dedicated turns.
+    /// Ignored in project config. Does not enable shadow reviews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_variant_split: Option<GuardianV3ShadowVariantSplit>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GuardianV3ShadowVariantSplit {
+    #[schemars(range(min = 0, max = 100))]
+    pub dedicated_turn: u8,
+    #[schemars(range(min = 0, max = 100))]
+    pub persistent: u8,
+}
+
+pub(crate) fn deserialize_guardian_v3_feature<'de, D>(
+    deserializer: D,
+) -> Result<Option<FeatureToml<GuardianV3ConfigToml>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let feature = Option::<FeatureToml<GuardianV3ConfigToml>>::deserialize(deserializer)?;
+    if let Some(FeatureToml::Config(config)) = &feature
+        && let Some(split) = config.shadow_variant_split
+        && split.dedicated_turn.checked_add(split.persistent) != Some(100)
+    {
+        return Err(serde::de::Error::custom(
+            "features.guardianv3.shadow_variant_split percentages must sum to 100",
+        ));
+    }
+    Ok(feature)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]

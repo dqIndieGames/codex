@@ -9,6 +9,7 @@ use codex_protocol::config_types::Settings;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
 use core_test_support::TempDirExt;
@@ -23,6 +24,7 @@ use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::local_requests;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
+use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
 use tokio::time::Duration;
 use tokio::time::timeout;
@@ -61,9 +63,12 @@ async fn websocket_fallback_switches_to_http_after_three_upgrade_required_failur
 
     let server = responses::start_sse_server().await;
 
-    let response_mock = mount_sse_once(
+    let response_mock = mount_sse_sequence(
         &server,
-        sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
+        vec![
+            sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
+            sse(vec![ev_response_created("resp-2"), ev_completed("resp-2")]),
+        ],
     )
     .await;
 
@@ -83,6 +88,10 @@ async fn websocket_fallback_switches_to_http_after_three_upgrade_required_failur
     let test = builder.build(&server).await?;
 
     test.submit_turn("hello").await?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(10)).await;
+    tokio::time::resume();
+    test.submit_turn("still here").await?;
 
     let requests = server.received_requests().await.unwrap_or_default();
     let websocket_attempts = requests
@@ -274,41 +283,61 @@ async fn websocket_fallback_shows_every_retry_in_release_and_debug() -> Result<(
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn websocket_fallback_is_sticky_across_turns() -> Result<()> {
+#[test_case::test_case(false; "sampling")]
+#[test_case::test_case(true; "foreground compaction")]
+#[tokio::test]
+async fn websocket_fallback_retries_on_a_later_turn_after_cooldown(compact: bool) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
+    Mock::given(method("GET"))
+        .and(path_regex(".*/responses$"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
     let response_mock = mount_sse_sequence(
         &server,
         vec![
             sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
             sse(vec![ev_response_created("resp-2"), ev_completed("resp-2")]),
+            sse(vec![
+                ev_response_created("resp-3"),
+                responses::ev_assistant_message("summary", "Summary"),
+                ev_completed("resp-3"),
+            ]),
+            sse(vec![ev_response_created("resp-4"), ev_completed("resp-4")]),
         ],
     )
     .await;
 
-    let mut builder = test_codex().with_config({
-        let base_url = format!("{}/v1", server.uri());
-        move |config| {
-            config.model_provider.base_url = Some(base_url);
-            config.model_provider.wire_api = WireApi::Responses;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.name = "OpenAI-compatible test provider".to_string();
             config.model_provider.supports_websockets = true;
             config.model_provider.stream_max_retries = Some(3);
             config.model_provider.request_max_retries = Some(0);
-        }
-    });
-    let test = builder.build(&server).await?;
+        })
+        .build_with_auto_env(&server)
+        .await?;
 
     test.submit_turn("first").await?;
     test.submit_turn("second").await?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(5)).await;
+    tokio::time::resume();
+    if compact {
+        test.codex.submit(Op::Compact).await?;
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
+    } else {
+        test.submit_turn("third").await?;
+    }
+    test.submit_turn("fourth").await?;
 
     let requests = server.received_requests().await.unwrap_or_default();
-    let websocket_attempts = requests
-        .iter()
-        .filter(|req| req.method == Method::GET && req.url.path().ends_with("/responses"))
-        .count();
-    let http_attempts = requests
+    let methods: Vec<_> = requests
         .iter()
         .filter(|req| req.method == Method::POST && req.url.path().ends_with("/responses"))
         .count();

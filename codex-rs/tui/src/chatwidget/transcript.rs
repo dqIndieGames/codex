@@ -28,15 +28,26 @@ pub(super) struct ActiveCellLayoutCache {
 /// Unfinished source and reply order within a turn. Live prompts have no reply order.
 type ReplayedCloudItems = std::collections::HashMap<String, (Option<String>, i64)>;
 
+/// Register the owner at item/started, even when a stream defers rendering the row.
+pub(super) struct PendingMcpCall {
+    pub(super) turn_id: String,
+    pub(super) group: Option<crate::history_cell::ActiveMcpCalls>,
+    pub(super) deferred_progress: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct TranscriptState {
     pub(super) active_cell: Option<Box<dyn HistoryCell>>,
     /// Background command rows awaiting an exit, even after turn cleanup or /stop.
     pub(super) pending_command_rows: std::collections::HashSet<String>,
     pub(super) missing_command_result: bool,
+    /// First-run guidance stays in the live viewport until the conversation starts.
+    pub(super) getting_started: Option<crate::history_cell::PlainHistoryCell>,
     /// Shared retained rows for concurrently running dynamic tools, removed on completion.
     pub(super) dynamic_calls:
         std::collections::HashMap<String, crate::history_cell::DynamicToolCallCell>,
+    /// Keep a handle to the original rows if another activity displaces a live MCP call.
+    pub(super) mcp_calls: std::collections::HashMap<String, PendingMcpCall>,
     /// Monotonic-ish counter used to invalidate transcript overlay caching.
     pub(super) active_cell_revision: u64,
     /// One bounded entry shared by layout and paint across unchanged active-cell frames.

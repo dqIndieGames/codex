@@ -108,7 +108,9 @@ mod command_exec;
 mod config_layer;
 mod plugin_mcp_launch;
 mod startup_config;
+pub use request_processors::account_processor::LogoutOutcome;
 pub use startup_config::StartupConfigArgs;
+pub use startup_config::logout_cli_account;
 pub use startup_config::print_startup_config;
 
 mod config_manager;
@@ -145,7 +147,9 @@ mod request_processors;
 mod request_serialization;
 mod server_request_error;
 mod skills_watcher;
+mod startup_error;
 mod startup_warnings;
+mod thread_image_references;
 mod thread_sample;
 mod thread_state;
 mod thread_status;
@@ -489,6 +493,8 @@ pub enum PluginStartupTasks {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppServerRuntimeOptions {
+    pub log_dir_requested: bool,
+    pub legacy_option_warnings: Vec<String>,
     /// Optional host-owned frozen cloud skill catalog and resources, loaded once at startup.
     pub cloud_skills_snapshot: Option<std::path::PathBuf>,
     pub code_mode_host_transport: CodeModeHostTransport,
@@ -502,6 +508,8 @@ pub struct AppServerRuntimeOptions {
 impl Default for AppServerRuntimeOptions {
     fn default() -> Self {
         Self {
+            log_dir_requested: false,
+            legacy_option_warnings: Vec::new(),
             cloud_skills_snapshot: None,
             code_mode_host_transport: CodeModeHostTransport::Local,
             plugin_startup_tasks: PluginStartupTasks::Start,
@@ -610,6 +618,14 @@ pub async fn run_main_with_transport_options(
         AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ false)
             .await
             .map_err(std::io::Error::other)?;
+    if config
+        .features
+        .enabled(codex_features::Feature::ChatgptAccountSwitching)
+    {
+        auth_manager
+            .saved_account_policy()
+            .set_enabled(/*enabled*/ true);
+    }
     config_manager
         .update_managed_config_loader(auth_manager.clone(), &config)
         .await;
@@ -691,12 +707,7 @@ pub async fn run_main_with_transport_options(
     };
     let state_db = state_db_init.state_db;
     if let Some(recovery_notice) = state_db_init.recovery_notice {
-        config_warnings.push(ConfigWarningNotification {
-            summary: SQLITE_RECOVERY_CONFIG_WARNING_SUMMARY.to_string(),
-            details: Some(recovery_notice.details),
-            path: None,
-            range: None,
-        });
+        config_warnings.push(recovery_notice.config_warning());
     }
 
     if let Ok(Some(err)) = check_execpolicy_for_warnings(&config.config_layer_stack).await {
@@ -771,7 +782,7 @@ pub async fn run_main_with_transport_options(
     let log_db = config
         .log_db_enabled
         .then(|| state_db.clone())
-        .flatten()
+        
         .map(|state_db| log_db::start(state_db, log_write_warning.clone()));
     let log_db_layer = log_db
         .clone()
@@ -784,10 +795,10 @@ pub async fn run_main_with_transport_options(
         .with(log_db_layer)
         .with(otel_layers)
         .try_init();
-    if let Some(error) = state_db.as_ref().and_then(|db| db.diagnostic_logs_error()) {
+    if let Some(error) = state_db.diagnostic_logs_error() {
         tracing::warn!(
-            event.name = "diagnostic_database_unavailable",
-            error,
+            target: "codex_app_server::log_dir",
+            { event.name = "diagnostic_database_unavailable", error },
             "diagnostic database unavailable"
         );
     }
@@ -795,6 +806,9 @@ pub async fn run_main_with_transport_options(
     #[cfg(unix)]
     if let Some(Err(err)) = nofile_limit_result {
         warn!(%err, "failed to raise managed app-server file descriptor limit");
+    }
+    for warning in runtime_options.legacy_option_warnings {
+        warn!(target: "codex_app_server::legacy_cli", "{warning}");
     }
     for warning in &config_warnings {
         match &warning.details {
@@ -900,11 +914,7 @@ pub async fn run_main_with_transport_options(
     drop(unix_socket_startup_lock);
 
     let remote_control_enabled = remote_control_policy == RemoteControlPolicy::Allowed
-        && remote_control_explicitly_requested
-        && state_db.is_some();
-    if remote_control_explicitly_requested && state_db.is_none() {
-        error!("remote control disabled because sqlite state db is unavailable");
-    }
+        && remote_control_explicitly_requested;
     let no_local_transport = transport_accept_handles.is_empty();
     if no_local_transport
         && remote_control_startup_mode != RemoteControlStartupMode::ResolvePersisted
@@ -914,8 +924,6 @@ pub async fn run_main_with_transport_options(
             ErrorKind::InvalidInput,
             if remote_control_policy == RemoteControlPolicy::DisabledByRequirements {
                 "no transport configured; remote control disabled by managed requirements"
-            } else if remote_control_explicitly_requested && state_db.is_none() {
-                "no transport configured; remote control disabled because sqlite state db is unavailable"
             } else {
                 "no transport configured; use --listen or enable remote control"
             },
@@ -931,7 +939,7 @@ pub async fn run_main_with_transport_options(
             installation_id: installation_id.clone(),
             policy: remote_control_policy,
         },
-        state_db.clone(),
+        Some(state_db.clone()),
         auth_manager.clone(),
         transport_event_tx.clone(),
         remote_control_shutdown_token.clone(),
@@ -1058,7 +1066,7 @@ pub async fn run_main_with_transport_options(
             environment_manager,
             feedback: feedback.clone(),
             log_db,
-            state_db: state_db.clone(),
+            state_db: Some(state_db),
             config_warnings,
             startup_warnings_tx,
             session_source,
@@ -1223,6 +1231,7 @@ pub async fn run_main_with_transport_options(
                                 let Some(session) = connections.remove(&connection_id) else {
                                     continue;
                                 };
+                                session.disconnect.cancel();
                                 let stdio_closed = session.origin == ConnectionOrigin::Stdio;
                                 session.rpc_gate.close().await;
                                 let outbound_closed = outbound_control_tx
@@ -1392,13 +1401,24 @@ struct SqliteRecoveryNotice {
     details: String,
 }
 
+impl SqliteRecoveryNotice {
+    fn config_warning(&self) -> ConfigWarningNotification {
+        ConfigWarningNotification {
+            summary: SQLITE_RECOVERY_CONFIG_WARNING_SUMMARY.to_string(),
+            details: Some(self.details.clone()),
+            path: None,
+            range: None,
+        }
+    }
+}
+
 struct RecoveredSqliteDatabase {
     database_path: String,
     backup_folder: String,
 }
 
 struct StateDbInitResult {
-    state_db: Option<rollout_state_db::StateDbHandle>,
+    state_db: rollout_state_db::StateDbHandle,
     recovery_notice: Option<SqliteRecoveryNotice>,
 }
 
@@ -1421,12 +1441,11 @@ async fn init_sqlite_state_db_with_fresh_start_on_corruption(
             }
 
             if !attempted_backups.insert(database_path.clone()) {
-                return Err(anyhow::anyhow!(
-                    "failed to initialize sqlite state runtime after moving damaged database file into a backup folder: {err}"
+                return Err(err.context(
+                    "failed to initialize sqlite state runtime after moving damaged database file into a backup folder"
                 ));
             }
 
-            let original_error = err.to_string();
             emit_state_db_backup_warning(&format!(
                 "Codex local database at {} appears damaged. Moving it into a backup folder so the app server can rebuild it from saved data.",
                 database_path.display()
@@ -1434,9 +1453,9 @@ async fn init_sqlite_state_db_with_fresh_start_on_corruption(
             let backups = codex_state::backup_runtime_db_for_fresh_start(database_path.as_path())
                 .await
                 .map_err(|backup_err| {
-                    anyhow::anyhow!(
-                        "failed to move damaged sqlite state database files into a backup folder: {backup_err}; original error: {original_error}"
-                    )
+                    err.context(format!(
+                        "failed to move damaged sqlite state database files into a backup folder: {backup_err}"
+                    ))
                 })?;
             for backup in &backups {
                 emit_state_db_backup_warning(&format!(
@@ -1448,7 +1467,13 @@ async fn init_sqlite_state_db_with_fresh_start_on_corruption(
         }
     })
     .await;
-    let state_db = result?;
+    // A later database can fail after a successful backup. Keep its location
+    // in the error even when the host cannot display a recovery notice.
+    let state_db = result.map_err(|err| {
+        backups.iter().fold(err, |err, backup| {
+            err.context(format!("Backed up {}", backup.backup_path.display()))
+        })
+    })?;
     let mut recovered_databases = Vec::new();
     let mut backup_folders = HashSet::new();
     for backup in backups {
@@ -1467,7 +1492,7 @@ async fn init_sqlite_state_db_with_fresh_start_on_corruption(
         emit_state_db_backup_warning(&notice.details);
     }
     Ok(StateDbInitResult {
-        state_db: Some(state_db),
+        state_db,
         recovery_notice,
     })
 }

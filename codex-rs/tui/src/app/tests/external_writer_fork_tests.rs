@@ -150,13 +150,14 @@ async fn external_writer_fork_opens_editable_thread_without_taking_source_lease(
     let (view, _notice) = server
         .read_thread_for_viewing(&app.config, &app.local_settings, thread_id)
         .await?;
+    app.bind_test_backend(server.backend_id());
     app.enqueue_primary_thread_session(view.session, view.turns)
         .await?;
     app.ensure_thread_channel(thread_id).mark_external_writer();
     // Navigation back to this read-only root must acknowledge its fresh snapshot.
-    let db = crate::init_state_db_for_app_server_target(&app.config, &AppServerTarget::Embedded)
-        .await?
-        .expect("state database");
+    let db = codex_rollout::state_db::try_init(&app.config)
+        .await
+        .map_err(|err| color_eyre::eyre::eyre!("{err:#}"))?;
     assert!(
         db.publish_thread_attention(thread_id, "parent-result")
             .await

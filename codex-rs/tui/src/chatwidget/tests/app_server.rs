@@ -55,6 +55,7 @@ pub(super) fn configured_thread_session(
         thread_settings_confirmed: true,
         confirmed_permissions: Some(std::sync::Arc::new(
             crate::session_state::ConfirmedPermissions {
+                block_directory_fork: false,
                 profile: PermissionProfile::read_only(),
                 active: None,
                 policy: AskForApproval::Never,
@@ -385,13 +386,21 @@ async fn safety_buffering_offers_one_retry_with_app_wording() {
     chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
     chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
     open_safety_buffering_retry_confirmation(&mut chat, &mut rx);
+    // The modal covers the Working label but leaves its blinking indicator visible.
+    let confirmation = |width| {
+        let popup = render_bottom_popup(&chat, width);
+        match popup.strip_prefix('◦') {
+            Some(rest) => format!("•{rest}"),
+            None => popup,
+        }
+    };
     assert_chatwidget_snapshot!(
         "safety_buffering_retry_confirmation",
-        render_bottom_popup(&chat, /*width*/ 80)
+        confirmation(/*width*/ 80)
     );
     assert_chatwidget_snapshot!(
         "safety_buffering_retry_confirmation_narrow",
-        render_bottom_popup(&chat, /*width*/ 40)
+        confirmation(/*width*/ 40)
     );
     assert!(op_rx.try_recv().is_err());
     while let Ok(event) = rx.try_recv() {
@@ -1211,6 +1220,7 @@ async fn live_app_server_turn_completed_clears_working_status_after_answer_item(
     assert_eq!(status.header(), "Working");
 
     let item = AppServerThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: "msg-1".to_string(),
         text: "Yes. What do you need?".to_string(),
@@ -1295,7 +1305,8 @@ async fn live_app_server_turn_started_sets_feedback_turn_id() {
 
     chat.open_feedback_note(
         crate::app_event::FeedbackCategory::Bug,
-        /*include_logs*/ false,
+        crate::app_event::FeedbackConsent::NoteOnly,
+        /*share*/ None,
         crate::bottom_pane::FeedbackAudience::External,
         /*can_save*/ true,
     );
@@ -1307,8 +1318,8 @@ async fn live_app_server_turn_started_sets_feedback_turn_id() {
             category: crate::app_event::FeedbackCategory::Bug,
             reason: None,
             turn_id: Some(turn_id),
-            include_logs: false,
-            destination: crate::app_event::FeedbackDestination::OpenAi,
+            consent: crate::app_event::FeedbackConsent::NoteOnly,
+            destination: crate::app_event::FeedbackDestination::OpenAi(None),
         }) if turn_id == "turn-1"
     );
 }
@@ -1599,6 +1610,7 @@ async fn live_app_server_command_execution_strips_shell_wrapper() {
             AppServerThreadItemPayload::CommandExecution {
                 model_context: None,
                 sandbox_type: None,
+                executor_environment_id: None,
                 id: "cmd-1".to_string(),
                 command: command.clone(),
                 cwd: test_path_buf("/tmp").abs().into(),
@@ -1625,6 +1637,7 @@ async fn live_app_server_command_execution_strips_shell_wrapper() {
             AppServerThreadItemPayload::CommandExecution {
                 model_context: None,
                 sandbox_type: None,
+                executor_environment_id: None,
                 id: "cmd-1".to_string(),
                 command,
                 cwd: test_path_buf("/tmp").abs().into(),
@@ -2027,6 +2040,7 @@ async fn live_app_server_turn_completion_repairs_dropped_message_deltas() {
     );
     completed_turn.items_view = codex_app_server_protocol::TurnItemsView::Summary;
     completed_turn.items = vec![ThreadItem::untimed(AppServerThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: "msg-1".to_string(),
         text: concat!(
@@ -2131,9 +2145,12 @@ async fn live_app_server_interleaved_flush_repairs_mismatched_completion() {
 async fn live_app_server_stream_recovery_restores_previous_status_header() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 
+    let thread_id = ThreadId::new();
+    chat.set_feature_enabled(Feature::Goals, /*enabled*/ true);
+    chat.thread_id = Some(thread_id);
     chat.handle_server_notification(
         ServerNotification::TurnStarted(TurnStartedNotification {
-            thread_id: "thread-1".to_string(),
+            thread_id: thread_id.to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
                 client_turn_id: None,
@@ -2151,6 +2168,60 @@ async fn live_app_server_stream_recovery_restores_previous_status_header() {
     );
     drain_insert_history(&mut rx);
 
+    let reason = "Selected model is at capacity. Please try a different model.";
+    chat.handle_server_notification(
+        ServerNotification::Error(ErrorNotification {
+            error: AppServerTurnError {
+                misalignment: None,
+                message: "Reconnecting... 1/5".to_string(),
+                codex_error_info: Some(CodexErrorInfo::ServerOverloaded),
+                additional_details: Some(reason.to_string()),
+            },
+            will_retry: true,
+            thread_id: thread_id.to_string(),
+            turn_id: "turn-1".to_string(),
+        }),
+        /*replay_kind*/ None,
+    );
+    assert_eq!(
+        chat.bottom_pane.status_widget().unwrap().header(),
+        "Reconnecting... 1/5"
+    );
+    chat.handle_server_notification(
+        ServerNotification::ThreadNameUpdated(
+            codex_app_server_protocol::ThreadNameUpdatedNotification {
+                thread_id: thread_id.to_string(),
+                thread_name: Some("Capacity check".to_string()),
+            },
+        ),
+        /*replay_kind*/ None,
+    );
+    assert_eq!(chat.thread_name.as_deref(), Some("Capacity check"));
+
+    super::status_and_layout::update_thread_goal(&mut chat, thread_id, AppThreadGoalStatus::Active);
+    assert!(
+        chat.current_goal_status
+            .as_ref()
+            .is_some_and(GoalStatusState::is_active)
+    );
+    let status = chat.bottom_pane.status_widget().unwrap();
+    assert_eq!(status.header(), "Reconnecting... 1/5");
+    assert_eq!(status.details(), Some(reason));
+
+    // Reopening a thread with no goal also refreshes its goal state.
+    chat.handle_server_notification(
+        ServerNotification::ThreadGoalCleared(
+            codex_app_server_protocol::ThreadGoalClearedNotification {
+                thread_id: thread_id.to_string(),
+            },
+        ),
+        /*replay_kind*/ None,
+    );
+    assert!(chat.current_goal_status.is_none());
+    let status = chat.bottom_pane.status_widget().unwrap();
+    insta::assert_snapshot!(status.header(), @"Reconnecting... 1/5");
+    assert_eq!(status.details(), Some(reason));
+
     chat.handle_server_notification(
         ServerNotification::Error(ErrorNotification {
             error: AppServerTurnError {
@@ -2162,7 +2233,7 @@ async fn live_app_server_stream_recovery_restores_previous_status_header() {
                 additional_details: None,
             },
             will_retry: true,
-            thread_id: "thread-1".to_string(),
+            thread_id: thread_id.to_string(),
             turn_id: "turn-1".to_string(),
         }),
         /*replay_kind*/ None,
@@ -2177,7 +2248,7 @@ async fn live_app_server_stream_recovery_restores_previous_status_header() {
     chat.handle_server_notification(
         ServerNotification::AgentMessageDelta(
             codex_app_server_protocol::AgentMessageDeltaNotification {
-                thread_id: "thread-1".to_string(),
+                thread_id: thread_id.to_string(),
                 turn_id: "turn-1".to_string(),
                 item_id: "item-1".to_string(),
                 delta: "hello".to_string(),

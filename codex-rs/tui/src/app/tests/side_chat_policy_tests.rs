@@ -14,6 +14,7 @@ use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
+use serde_json::json;
 
 /// Captures one real model request and waits until its turn can be inherited by a fork.
 pub(super) async fn ask(
@@ -57,9 +58,30 @@ pub(super) async fn ask(
 
 #[tokio::test]
 async fn temporary_side_chat_sends_policy_on_its_first_request() -> Result<()> {
+    check_side_chat_first_request(SideChatStorage::Temporary).await
+}
+
+#[tokio::test]
+async fn saved_side_chats_preserve_the_parent_prefix_and_retire_persistent_mode() -> Result<()> {
+    check_side_chat_first_request(SideChatStorage::Attached).await
+}
+
+async fn check_side_chat_first_request(storage: SideChatStorage) -> Result<()> {
     let mut app = make_test_app().await;
     let model = responses::start_mock_server().await;
-    app_test_support::MockResponsesConfig::new(&model.uri()).write(&app.config.codex_home)?;
+    let mut info = codex_models_manager::model_info::model_info_from_slug("mock-model");
+    info.supports_reasoning_effort_updates = true;
+    info.use_responses_lite = true;
+    info.default_reasoning_level = Some(ReasoningEffortConfig::Low);
+    let catalog = app.config.codex_home.as_path().join("catalog.json");
+    std::fs::write(&catalog, serde_json::to_vec(&json!({"models": [info]}))?)?;
+    app_test_support::MockResponsesConfig::new(&model.uri())
+        .with_model("custom/mock-model")
+        .with_provider_name("OpenAI")
+        .with_provider_config("supports_websockets = false")
+        .with_root_config(&format!("model_catalog_json = {catalog:?}"))
+        .with_root_config("model_reasoning_effort = 'persistent'")
+        .write(&app.config.codex_home)?;
     app.config = app
         .rebuild_config_for_cwd(app.config.cwd.to_path_buf())
         .await?;
@@ -74,19 +96,31 @@ async fn temporary_side_chat_sends_policy_on_its_first_request() -> Result<()> {
         /*initial_user_message*/ None,
     )
     .await?;
-    ask(&mut server, &model, parent, "Parent question").await?;
+    let parent_request = ask(&mut server, &model, parent, "Parent question").await?;
+    assert!(
+        parent_request
+            .message_input_texts("developer")
+            .iter()
+            .any(|text| text.starts_with("<persistent_mode>"))
+    );
 
+    assert_eq!(
+        parent_request.body_json()["reasoning"]["effort"],
+        "disabled"
+    );
     let fork = server
         .sidebar_fork(
             app.local_settings.clone(),
             app.side_fork_config(),
-            /*workspace_roots*/ None,
+            /*parent_permissions*/ None,
             parent,
             /*profile*/ None,
-            crate::app_server_session::SideChatStorage::Temporary,
+            storage,
         )
         .await?;
+    assert_eq!(fork.storage, storage);
     fork.boundary.expect("side-chat context injection");
+    assert_eq!(fork.thread.session.reasoning_effort, None);
     let child = ask(
         &mut server,
         &model,
@@ -94,19 +128,44 @@ async fn temporary_side_chat_sends_policy_on_its_first_request() -> Result<()> {
         "Side question",
     )
     .await?;
-    let policy = child
-        .message_input_texts("developer")
-        .into_iter()
+    assert_eq!(child.body_json()["reasoning"]["effort"], "disabled");
+    assert!(child.input().starts_with(&parent_request.input()));
+    assert_eq!(
+        child.inputs_of_type("configuration_update"),
+        vec![json!({"type": "configuration_update", "reasoning": {"effort": "low"}})]
+    );
+    let instructions = child.message_input_texts("developer");
+    assert!(instructions.iter().any(|text| {
+        text.contains("The previously provided persistent-mode instructions no longer apply.")
+    }));
+    let policy = instructions
+        .iter()
         .find(|text| text.contains("<side_conversation>"))
         .expect("first child request must contain the side-chat developer policy");
-    assert!(policy.contains("Scheduled updates"));
-    assert!(policy.contains("main conversation without calling create_worktree"));
+    if storage == SideChatStorage::Temporary {
+        assert!(policy.contains("Scheduled updates"));
+        assert!(policy.contains("main conversation without calling create_worktree"));
+    }
     assert!(
         child
             .message_input_texts("user")
             .iter()
             .any(|text| text.starts_with("Side conversation boundary."))
     );
+
+    // A resumed parent can have no saved effort even when config.toml selects Persistent.
+    app.chat_widget.set_reasoning_effort(/*effort*/ None);
+    let unset = server
+        .sidebar_fork(
+            app.local_settings.clone(),
+            app.side_fork_config(),
+            /*parent_permissions*/ None,
+            parent,
+            /*profile*/ None,
+            storage,
+        )
+        .await?;
+    assert_eq!(unset.thread.session.reasoning_effort, None);
     server.shutdown().await?;
     Ok(())
 }
@@ -309,6 +368,7 @@ async fn saved_chat_parent(
         .await?;
     app.local_settings = app.local_settings.clone().for_tui(tui);
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    app.bind_test_backend(server.backend_id());
     let parent = server.start_thread(&app.config).await?.session.thread_id;
     ask(&mut server, &model, parent, "Main-only prompt").await?;
     server.thread_set_name(parent, "Main plan".into()).await?;
@@ -324,7 +384,7 @@ async fn fork_saved_chat(
         .sidebar_fork(
             app.local_settings.clone(),
             app.config.clone(),
-            /*workspace_roots*/ None,
+            /*parent_permissions*/ None,
             parent,
             /*profile*/ None,
             SideChatStorage::Attached,
@@ -349,8 +409,14 @@ async fn a_side_history_page_survives_another_backends_reconnect() -> Result<()>
     check_background_side_chat(SideDeparture::Reconnected).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_a_selected_side_for_another_root_preserves_its_editor() -> Result<()> {
+    check_background_side_chat(SideDeparture::Child).await
+}
+
 enum SideDeparture {
     Parent,
+    Child,
     Lagged,
     Reconnected,
 }
@@ -367,13 +433,13 @@ async fn check_background_side_chat(departure: SideDeparture) -> Result<()> {
     let mut source = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let owner = source.backend_id();
     let other_owner = other.backend_id();
-    app.app_server_backend_id = Some(owner);
+    app.bind_test_backend(owner);
     app.backend_registry.connect(&source);
     app.backend_registry.connect(&other);
     let started = source.start_thread(&app.config).await?;
     let parent = started.session.thread_id;
     ask(&mut source, &model, parent, "Parent").await?;
-    app.backend_registry.register_started(owner, &started)?;
+    app.claim_thread_owner(owner.thread(parent))?;
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     enable_side_retention(&mut app)?;
@@ -434,11 +500,14 @@ async fn check_background_side_chat(departure: SideDeparture) -> Result<()> {
             backwards_cursor: None,
         }),
     };
-    app.select_agent_thread(&mut tui, &mut source, parent)
-        .await?;
-    drain_app_events(&mut app, &mut tui, &mut source, &mut events).await?;
+    if !matches!(departure, SideDeparture::Child) {
+        app.select_agent_thread(&mut tui, &mut source, parent)
+            .await?;
+        drain_app_events(&mut app, &mut tui, &mut source, &mut events).await?;
+    }
     app.enqueue_thread_notification(child, turn_started_notification(child, "side-turn"))
         .await?;
+    app.drain_active_thread_events(&mut tui).await?;
 
     let target = |backend_id, thread_id| crate::resume_picker::SessionTarget {
         backend_id,
@@ -472,7 +541,7 @@ async fn check_background_side_chat(departure: SideDeparture) -> Result<()> {
         callback("Late side callback");
     }
     let slot = backends.slot(owner).unwrap();
-    let (source, inputs) = backends.session_and_parked_inputs(slot);
+    let source = backends.session_at(slot);
     let gap = lagged.then_some(AppServerEvent::Lagged { skipped: 1 });
     let apps = matches!(departure, SideDeparture::Parent).then(|| {
         AppServerEvent::ServerNotification(Box::new(ServerNotification::AppListUpdated(
@@ -487,8 +556,6 @@ async fn check_background_side_chat(departure: SideDeparture) -> Result<()> {
     for event in gap.into_iter().chain(apps).chain(notifications) {
         app.handle_polled_backend_event(
             source,
-            other_owner,
-            inputs,
             AppServerSessionEvent {
                 backend_id: owner,
                 event,
@@ -504,7 +571,7 @@ async fn check_background_side_chat(departure: SideDeparture) -> Result<()> {
     if lagged {
         assert!(source.take_deferred_history_page(child).is_none());
     }
-    let other = backends.session_at_mut(backends.displayed);
+    let other = backends.session_at_mut(backends.registered_slot(app.selected_backend_id()));
     drain_app_events(&mut app, &mut tui, other, &mut events).await?;
     let answers = |view: &ThreadView, text: &str| {
         view.transcript_cells
@@ -593,7 +660,7 @@ async fn reopening_a_saved_side_chat_restores_search_only_on_cold_resume() -> Re
         ResumeModelSettings::PreserveSideConversation,
     ))
     .await?;
-    app.primary_thread_id = Some(parent);
+    app.bind_task_root(parent);
     app.threads.side_threads.insert(
         child,
         SideThreadState {
@@ -713,6 +780,7 @@ async fn scrollback_cycles_saved_side_chats_after_resume() -> Result<()> {
 
     let cycle = TuiEvent::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    app.bind_test_backend(server.backend_id());
     let resumed = server
         .resume_thread(
             &app.local_settings,
@@ -742,10 +810,9 @@ async fn scrollback_cycles_saved_side_chats_after_resume() -> Result<()> {
     assert!(app.chat_widget.opening_dot.is_none());
     assert_eq!(app.sidebar().unwrap().discovery.request(), Some(stale));
     assert_eq!(app.current_displayed_thread_id(), Some(parent));
+    app.bind_test_backend(crate::backend_id::BackendId::new());
     app.handle_polled_backend_event(
         &server,
-        crate::backend_id::BackendId::new(),
-        &mut Default::default(),
         AppServerSessionEvent {
             backend_id: server.backend_id(),
             event: unarchive(),
@@ -755,6 +822,7 @@ async fn scrollback_cycles_saved_side_chats_after_resume() -> Result<()> {
     assert_eq!(app.sidebar().unwrap().discovery.request(), None);
 
     // On the displayed backend the same change retries the cycle. Esc cancels it.
+    app.bind_test_backend(server.backend_id());
     boxed_future!(app.handle_tui_event(&mut tui, &mut server, cycle.clone())).await?;
     let stale = app.sidebar().unwrap().discovery.request().unwrap();
     app.handle_app_server_event(&server, unarchive()).await;
@@ -816,6 +884,10 @@ async fn scrollback_cycles_saved_side_chats_after_resume() -> Result<()> {
                 .map(|row| row.to_string())
                 .collect::<String>();
             assert!(transcript.contains(prompt) && !transcript.contains("Main-only prompt"));
+            // The second chat has a draft, so Ctrl+C would clear it instead of leaving.
+            if !footers.is_empty() {
+                app.chat_widget.insert_str("draft");
+            }
             let footer = render_bottom_popup(&app.chat_widget, /*width*/ 120);
             let (_, side_footer) = footer.split_once("Side ").expect("side chat footer");
             footers.push(side_footer.lines().next().unwrap().trim().to_string());
@@ -853,8 +925,8 @@ async fn scrollback_cycles_saved_side_chats_after_resume() -> Result<()> {
     assert_eq!(app.chat_widget.composer_text_with_pending(), draft);
     assert!(!tui.is_alt_screen_active());
     insta::assert_snapshot!(footers.join("\n"), @"
-    1/3 from main thread · ⌃/ to cycle · ⌃c to close
-    2/3 from main thread · ⌃/ to cycle · ⌃c to close
+    1/3 from main · ⌃/ to cycle · ⌃c to stop & leave
+    2/3 from main · ⌃/ to cycle
     ");
     server.shutdown().await?;
     Ok(())
@@ -912,7 +984,7 @@ async fn reselecting_a_rebound_side_chat_restores_evicted_history() -> Result<()
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
     let (mut server, model, parent) = Box::pin(saved_chat_parent(&mut app, &tui)).await?;
-    app.app_server_backend_id = Some(server.backend_id());
+    app.bind_test_backend(server.backend_id());
     let started = server
         .resume_thread(
             &app.local_settings,

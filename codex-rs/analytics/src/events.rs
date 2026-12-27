@@ -41,6 +41,7 @@ use codex_protocol::approvals::NetworkApprovalProtocol;
 use codex_protocol::error::CodexErrorSubreason;
 use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::models::SandboxPermissions;
+use codex_protocol::protocol::GranularApprovalConfig;
 use codex_protocol::protocol::GuardianAssessmentOutcome;
 use codex_protocol::protocol::GuardianCommandSource;
 use codex_protocol::protocol::GuardianRiskLevel;
@@ -901,6 +902,8 @@ pub(crate) enum WebSearchActionKind {
 #[derive(Serialize)]
 pub(crate) struct CodexCommandExecutionEventParams {
     pub(crate) sandbox_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) executor_environment_id: Option<String>,
     pub(crate) model_slug: Option<String>,
     pub(crate) reasoning_effort: Option<String>,
     #[serde(flatten)]
@@ -1208,10 +1211,13 @@ pub(crate) struct CodexTurnEventParams {
     pub(crate) reasoning_summary: Option<String>,
     pub(crate) service_tier: String,
     pub(crate) approval_policy: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) granular_approval_config: Option<GranularApprovalConfig>,
     pub(crate) approvals_reviewer: String,
     pub(crate) guardian_v2_enabled: bool,
     pub(crate) multi_agent_version: codex_protocol::protocol::MultiAgentVersion,
     pub(crate) sandbox_network_access: bool,
+    pub(crate) windows_mxc_opt_out: bool,
     pub(crate) collaboration_mode: Option<&'static str>,
     pub(crate) personality: Option<String>,
     pub(crate) workspace_kind: Option<String>,

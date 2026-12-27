@@ -361,9 +361,12 @@ pub struct ConfigToml {
     /// Default: `300000` (5 minutes).
     pub background_terminal_max_timeout: Option<u64>,
 
-    /// Seconds a thread must have no subscribers and no activity before app-server
-    /// unloads it. Defaults to 60 (1 minute); zero unloads immediately.
-    /// Resolved when each thread is loaded; request config overrides apply per thread.
+    /// Seconds app-server waits to unload an idle thread after its last subscriber leaves.
+    /// Automatic progress subscriptions alone do not keep a reloadable child loaded
+    /// once its owner leaves. The delay restarts when the last observer leaves.
+    /// Unloading releases the thread's MCP connections. State held only by an MCP
+    /// server can be lost when its last connection closes.
+    /// Defaults to 60 seconds. Zero unloads immediately. Resolved per thread at load time.
     pub thread_unload_delay_secs: Option<u64>,
 
     /// Deprecated: ignored.
@@ -740,6 +743,7 @@ pub struct ToolsToml {
     pub web_search: Option<WebSearchToolConfig>,
     pub experimental_request_user_input: Option<ExperimentalRequestUserInput>,
     pub update_plan: Option<UpdatePlanToolConfig>,
+    pub image_generation: Option<ImageGenerationToolConfig>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
@@ -779,6 +783,25 @@ pub struct ExperimentalRequestUserInput {
 pub struct UpdatePlanToolConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// Storage settings for the native image generation tool.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ImageGenerationToolConfig {
+    #[serde(default)]
+    pub storage: ImageGenerationStorage,
+}
+
+/// Where the app server saves generated images when a write succeeds.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageGenerationStorage {
+    /// Save on the app server under CODEX_HOME.
+    #[default]
+    CodexHome,
+    /// Save in the default executor's working directory using its filesystem permissions.
+    Workspace,
 }
 
 #[derive(Deserialize)]
@@ -971,6 +994,11 @@ impl ConfigToml {
     }
 }
 
+/// Whether this ID is reserved for a built-in provider, even when it allows some overrides.
+pub fn is_reserved_model_provider_id(provider_id: &str) -> bool {
+    RESERVED_MODEL_PROVIDER_IDS.contains(&provider_id)
+}
+
 pub fn validate_reserved_model_provider_ids(
     model_providers: &HashMap<String, ModelProviderInfo>,
 ) -> Result<(), String> {
@@ -988,7 +1016,7 @@ pub fn validate_reserved_model_provider_ids(
             !matches!(
                 key.as_str(),
                 AMAZON_BEDROCK_PROVIDER_ID | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID | GCP_PROVIDER_ID
-            ) && RESERVED_MODEL_PROVIDER_IDS.contains(&key.as_str())
+            ) && is_reserved_model_provider_id(key)
         })
         .map(|key| format!("`{key}`"))
         .collect::<Vec<_>>();

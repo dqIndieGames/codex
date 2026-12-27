@@ -67,7 +67,6 @@ async fn open_in_codex_scenario() -> Result<()> {
         &crate::AppServerTarget::Embedded,
         Vec::new(),
         codex_config::LoaderOverrides::without_managed_config_for_tests(),
-        /*state_db*/ None,
         Arc::clone(&app.environment_manager),
     )
     .await?;
@@ -77,6 +76,7 @@ async fn open_in_codex_scenario() -> Result<()> {
     server
         .start_dynamic_tool_mcp(
             config.clone(),
+            /*source_config*/ Default::default(),
             app.local_settings.workspace_enabled(&config),
             app.app_event_tx
                 .for_connection(server.backend_id(), generation),
