@@ -1653,7 +1653,7 @@ pub(crate) async fn logout_single_account(
         None => Ok(None),
     };
     let logged_out = codex_login::logout_with_revoke(
-        &config.codex_home,
+        &config.auth_storage_home(),
         config.cli_auth_credentials_store_mode,
         config.auth_keyring_backend_kind(),
         &config.auth_route_config(),

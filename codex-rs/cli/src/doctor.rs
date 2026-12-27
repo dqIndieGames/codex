@@ -1241,7 +1241,7 @@ fn config_toml_details(config: &Config, details: &mut Vec<String>) {
 
 fn auth_check(config: &Config, workload_identity_authenticated: bool) -> DoctorCheck {
     let mut details = Vec::new();
-    let auth_path = config.codex_home.join("auth.json");
+    let auth_path = config.auth_storage_home().join("auth.json");
     details.push(format!(
         "auth storage mode: {:?}",
         config.cli_auth_credentials_store_mode
@@ -1284,7 +1284,7 @@ fn auth_check(config: &Config, workload_identity_authenticated: bool) -> DoctorC
     }
 
     match load_auth_dot_json(
-        &config.codex_home,
+        &config.auth_storage_home(),
         config.cli_auth_credentials_store_mode,
         config.auth_keyring_backend_kind(),
     ) {
@@ -2691,7 +2691,7 @@ fn provider_reachability_plan(config: &Config) -> ReachabilityPlan {
             .collect::<HashMap<_, _>>()
     });
     let stored_auth = load_auth_dot_json(
-        &config.codex_home,
+        &config.auth_storage_home(),
         config.cli_auth_credentials_store_mode,
         config.auth_keyring_backend_kind(),
     )
