@@ -379,7 +379,6 @@ impl ChatWidget {
         if !route_checked
             && self.thread_params_mode == crate::ThreadParamsMode::Embedded
             && self.has_chatgpt_account()
-            && !self.config.model_provider.experimental_bearer_token_is_non_empty()
             && !self.turn_lifecycle.agent_turn_running
             && source != UserMessageSource::SafetyRecourse
             && (shell_escape_policy == ShellEscapePolicy::Disallow || !user_message.text.starts_with('!'))

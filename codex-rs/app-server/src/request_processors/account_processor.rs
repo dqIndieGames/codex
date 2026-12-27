@@ -126,6 +126,7 @@ pub(crate) struct AccountRequestProcessor {
     workspace_routing: Arc<Mutex<Option<workspace_routing::CachedWorkspaceRouting>>>,
     workspace_routing_fetches: Arc<Mutex<workspace_routing::WorkspaceRoutingFetches>>,
     interactive_routing: Arc<Mutex<Option<workspace_routing::InteractiveRouting>>>,
+    routing_session: tokio::sync::watch::Sender<Arc<codex_login::WorkspaceRoutingSession>>,
     workspace_routing_shutdown: CancellationToken,
     gateway_login: Arc<std::sync::Mutex<Option<gateway_oauth::ActiveGatewayLogin>>>,
     gateway_clients:
@@ -155,6 +156,7 @@ impl AccountRequestProcessor {
         ));
         let processor = Arc::new(Self {
             _gateway_notifications: Arc::new(gateway_notifications),
+            routing_session: tokio::sync::watch::channel(Arc::new(config.workspace_routing_session())).0,
             auth_manager,
             thread_manager,
             outgoing,

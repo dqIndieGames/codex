@@ -56,6 +56,14 @@ pub trait WorkspaceRoutingResolver: Send + Sync {
         request: WorkspaceRoutingRequest,
     ) -> Pin<Box<dyn Future<Output = io::Result<Option<WorkspaceRouting>>> + Send + '_>>;
 
+    /// Drop discovery for the previous provider when a live session changes its credentials.
+    fn refresh_workspace_provider(
+        &self,
+        _session: WorkspaceRoutingSession,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+
     /// Reload the account owner's policy after local file credentials changed.
     fn refresh_file_auth_policy(
         &self,
@@ -68,6 +76,12 @@ impl AuthManager {
     /// Installs the app-server's routing owner before accepting model requests.
     pub fn set_workspace_routing_resolver(&self, resolver: Weak<dyn WorkspaceRoutingResolver>) {
         assert!(self.workspace_routing_resolver.set(resolver).is_ok());
+    }
+
+    pub async fn refresh_workspace_provider(&self, session: WorkspaceRoutingSession) {
+        if let Some(owner) = self.workspace_routing_resolver.get().and_then(Weak::upgrade) {
+            owner.refresh_workspace_provider(session).await;
+        }
     }
 
     /// CLI callers without a discovery owner retain their existing routing behavior.

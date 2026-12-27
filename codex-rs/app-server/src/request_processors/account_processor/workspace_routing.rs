@@ -83,6 +83,10 @@ pub(super) enum WorkspaceRoutingError {
     DiscoveryUnauthorized,
     #[error(transparent)]
     RefreshTokenRejected(RefreshTokenFailedError),
+    #[error("工作区访问被拒绝（HTTP 403），请检查当前账号的工作区权限。")]
+    DiscoveryForbidden,
+    #[error("工作区查询被网络策略拒绝。")]
+    DiscoveryPolicyDenied,
     #[error("workspace routing discovery failed")]
     DiscoveryFailed,
     #[error("selected workspace missing from routing discovery")]
@@ -214,6 +218,9 @@ fn discovery_failed(error: &BackendRequestError) -> WorkspaceRoutingError {
     use codex_http_client::HttpError;
     let transient = match error {
         BackendRequestError::UnexpectedStatus { status, .. } => {
+            if status.as_u16() == 403 {
+                return WorkspaceRoutingError::DiscoveryForbidden;
+            }
             status.is_server_error() || matches!(status.as_u16(), 408 | 429)
         }
         BackendRequestError::Other(cause) => match cause.downcast_ref::<HttpError>() {
@@ -221,7 +228,7 @@ fn discovery_failed(error: &BackendRequestError) -> WorkspaceRoutingError {
             Some(HttpError::Request(err)) => err.is_connect() || err.is_timeout() || err.is_body() || err.is_request(),
             _ => false,
         },
-        BackendRequestError::Policy(_) => false,
+        BackendRequestError::Policy(_) => return WorkspaceRoutingError::DiscoveryPolicyDenied,
     };
     if transient {
         WorkspaceRoutingError::TransientDiscovery
@@ -238,10 +245,11 @@ impl AccountRequestProcessor {
         let auth_changes = self.auth_manager.auth_change_state_receiver();
         let revision = *auth_changes.borrow();
         let auth = self.auth_manager.auth_cached()?;
-        if !auth.is_chatgpt_auth() || self.config.model_provider.experimental_bearer_token_is_non_empty() {
+        let mut provider_changes = self.routing_session.subscribe();
+        let config = Arc::clone(&provider_changes.borrow());
+        if !auth.is_chatgpt_auth() || config.model_provider.experimental_bearer_token_is_non_empty() {
             return None;
         }
-        let config = &self.config;
         let key = WorkspaceRoutingKey {
             auth_generation: revision.generation,
             chatgpt_account_id: auth.get_account_id().unwrap_or_default(),
@@ -298,6 +306,7 @@ impl AccountRequestProcessor {
                 biased;
                 _ = processor.workspace_routing_shutdown.cancelled() => {},
                 _ = tx.closed() => {},
+                _ = provider_changes.changed() => {},
                 _ = changes.wait_for(|s| s.owner_generation != revision.owner_generation) => {},
                 _ = run => {},
             }
@@ -328,10 +337,13 @@ impl AccountRequestProcessor {
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let changes = self.auth_manager.auth_change_state_receiver();
         let revision = *changes.borrow();
-        let provider = create_model_provider(self.config.model_provider.clone(), Some(self.auth_manager.clone()));
+        let current = self.routing_session.subscribe();
+        let provider_info = current.borrow().model_provider.clone();
+        let independent = provider_info.experimental_bearer_token_is_non_empty();
+        let provider = create_model_provider(provider_info, Some(self.auth_manager.clone()));
         let state = provider.account_state().map_err(|err| invalid_request(err.to_string()))?;
         let account = state.account.map(Account::from);
-        let mut scope = String::new();
+        let mut scope = if independent { "provider-token".to_string() } else { String::new() };
         let mut progress = RouteProgress { ready: true, ..Default::default() };
         let chatgpt = matches!(&account, Some(Account::Chatgpt { .. }));
         if chatgpt {
@@ -341,7 +353,9 @@ impl AccountRequestProcessor {
             progress = rx.borrow().clone();
         }
         let auth = self.auth_manager.auth_cached();
-        if changes.borrow().owner_generation != revision.owner_generation {
+        if current.has_changed().unwrap_or(true)
+            || changes.borrow().owner_generation != revision.owner_generation
+        {
             return Err(invalid_request("workspace login changed".to_string()));
         }
         let account = progress.resolved.unwrap_or_else(|| GetAccountResponse {
@@ -357,6 +371,40 @@ impl AccountRequestProcessor {
 }
 
 impl WorkspaceRoutingResolver for AccountRequestProcessor {
+    fn refresh_workspace_provider(
+        &self,
+        session: codex_login::WorkspaceRoutingSession,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let managed = !session.model_provider.experimental_bearer_token_is_non_empty();
+            let previous = {
+                let mut active = self.interactive_routing.lock().await;
+                let current = Arc::clone(&self.routing_session.borrow());
+                if current.model_provider_id == session.model_provider_id
+                    && current.model_provider == session.model_provider
+                {
+                    return;
+                }
+                // Wake the old lookup even when other readers still hold its receiver.
+                let previous = self.routing_session.send_replace(Arc::new(session));
+                *active = None;
+                *self.workspace_routing.lock().await = None;
+                self.workspace_routing_fetches.lock().await.clear();
+                previous
+            };
+            if managed && self.auth_manager.auth_cached().as_ref().is_some_and(CodexAuth::is_chatgpt_auth) {
+                let _ = self.interactive_route().await;
+                if previous.model_provider.experimental_bearer_token_is_non_empty() {
+                    self.outgoing
+                        .send_server_notification(ServerNotification::AccountUpdated(
+                            self.current_account_updated_notification(),
+                        ))
+                        .await;
+                }
+            }
+        })
+    }
+
     fn refresh_file_auth_policy(
         &self,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
@@ -408,7 +456,7 @@ impl AccountRequestProcessor {
             return Ok(None);
         }
 
-        if self.config.model_provider.experimental_bearer_token_is_non_empty() {
+        if self.routing_session.borrow().model_provider.experimental_bearer_token_is_non_empty() {
             return Ok(None);
         }
         self.await_interactive_route().await?;
@@ -500,6 +548,8 @@ impl AccountRequestProcessor {
         let mut auth_changes = self.auth_manager.auth_change_state_receiver();
         let auth_state = *auth_changes.borrow_and_update();
         let current_auth_changes = auth_changes.clone();
+        let mut provider_changes = self.routing_session.subscribe();
+        let current_provider = provider_changes.clone();
         let read = Box::pin(async {
             let session = request.and_then(|request| request.session.as_ref());
             let load_config = |layers| {
@@ -747,6 +797,9 @@ impl AccountRequestProcessor {
                     };
                     {
                         let mut cached = self.workspace_routing.lock().await;
+                        if current_provider.has_changed().unwrap_or(true) {
+                            return Err(WorkspaceRoutingError::ConfigurationChanged.into());
+                        }
                         if current_auth_changes.borrow().owner_generation
                             != auth_state.owner_generation
                         {
@@ -805,6 +858,9 @@ impl AccountRequestProcessor {
             }
             _ = auth_changes.wait_for(|state| state.owner_generation != auth_state.owner_generation) => {
                 return Err(WorkspaceRoutingError::AccountChanged.into());
+            }
+            _ = provider_changes.changed() => {
+                return Err(WorkspaceRoutingError::ConfigurationChanged.into());
             }
             result = tokio::time::timeout(Duration::from_secs(/*secs*/ 15), read) => {
                 result.map_err(|_| WorkspaceRoutingError::DiscoveryTimeout)?

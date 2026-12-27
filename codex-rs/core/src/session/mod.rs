@@ -2810,11 +2810,13 @@ impl Session {
         } = refresh;
         let notify_config_contributors = !self.services.extensions.config_contributors().is_empty();
 
-        let (previous_config, new_config, model_provider) = {
+        let (previous_config, new_config, model_provider, routing_session) = {
             let mut state = self.state.lock().await;
             let previous_config = notify_config_contributors
                 .then(|| Self::build_effective_session_config(&state.session_configuration));
             let mut config = (*state.session_configuration.original_config_do_not_use).clone();
+            let provider_changed =
+                config.model_provider_id != provider_id || config.model_provider != provider;
             config.model_provider_id = provider_id.clone();
             config.model_provider = provider.clone();
             config
@@ -2830,12 +2832,17 @@ impl Session {
                 credentials: Arc::clone(&self.services.auth_manager),
                 runtime_auth: runtime.map(|runtime| (runtime, config.runtime_auth_mode)),
             }.model_provider(provider);
+            let routing_session = provider_changed.then(|| config.workspace_routing_session());
             state.session_configuration.provider = model_provider.clone();
             state.session_configuration.original_config_do_not_use = Arc::new(config);
             let new_config = notify_config_contributors
                 .then(|| Self::build_effective_session_config(&state.session_configuration));
-            (previous_config, new_config, model_provider)
+            (previous_config, new_config, model_provider, routing_session)
         };
+
+        if let Some(session) = routing_session {
+            self.services.auth_manager.refresh_workspace_provider(session).await;
+        }
 
         self.emit_config_changed_contributors(previous_config.as_ref(), new_config.as_ref());
         self.services
